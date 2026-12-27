@@ -16,7 +16,7 @@
 
 [Sources]
   Tb710fuMenu.c
-  Tb710fuMenuConfig.c
+  Tb710fuTarget.c
   Tb710fuMenuUi.c
 
 [Packages]
@@ -42,6 +42,8 @@
   UefiRuntimeServicesTableLib
 
 [Protocols]
+  gEfiLoadedImageProtocolGuid
+  gEfiBlockIoProtocolGuid
   gEfiGraphicsOutputProtocolGuid    ## CONSUMES
   gEfiSerialIoProtocolGuid          ## CONSUMES
   gEfiSimpleFileSystemProtocolGuid  ## CONSUMES

@@ -1,20 +1,12 @@
 /** @file
-  TB710FU 现代 UEFI 多系统启动菜单控制器。
-
-  交互与特性：
-    - 现代 2x3 圆角玻璃卡片网格（启动菜单 / 高级工具双页切换）；
-    - 物理按键（音量上/下切换，电源键确认）与触控（单击选中，再次点击执行；页签单击直达）；
-    - 自动启动倒计时支持 unixnu.toml [boot] default / timeout，并可通过按键、触控或串口自动暂停；
-    - 同包 boot_a 直接交棒原厂安卓、ESP Linux、Fastboot / Fastbootd / Recovery / EDL 9008、
-      槽位重设、系统与硬件信息弹窗、USB CDC-ACM 串口诊断与交互命令。
-
-  GUID 复用 PcdBootManagerMenuFile 的 UiApp GUID，BDS 会把它当作
-  “启动菜单”自动执行；“UniXNU”项返回 EFI_SUCCESS 让 BDS 继续走启动项。
+  TB710FU 单槽 ESP 菜单。所有交互入口共用编译选定的 Linux 或 macOS 引导路径。
+  仅在用户选择 Android 后返回 boot_a 第一级执行直接交接。
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #include <Uefi.h>
+#include <Tb710fuAndroidHandoff.h>
 
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
@@ -39,21 +31,26 @@
 #include "Protocol/Tb710fuTouch.h"
 #include "Protocol/Tb710fuPanelPower.h"
 #include "Protocol/Tb710fuUfsBootLun.h"
-#include "Tb710fuMenuConfig.h"
 #include "Tb710fuMenuUi.h"
+#include "Tb710fuTarget.h"
 
-#define ACTION_BOOT        TB710FU_ACTION_BOOT
-#define ACTION_PERMANENT   TB710FU_ACTION_PERMANENT
-#define ACTION_FASTBOOTD   TB710FU_ACTION_FASTBOOTD
-#define ACTION_FASTBOOT    TB710FU_ACTION_FASTBOOT
-#define ACTION_RECOVERY    TB710FU_ACTION_RECOVERY
-#define ACTION_EDL         TB710FU_ACTION_EDL
-#define ACTION_ONESHOT     TB710FU_ACTION_SLOT_INFO
-#define ACTION_RETIRED     ((TB710FU_MENU_ACTION)0xFD)  /* slot-switch card removed in single-slot mode */
-#define ACTION_CDC         TB710FU_ACTION_CDC
-#define ACTION_REBOOT      TB710FU_ACTION_REBOOT
-#define ACTION_SHUTDOWN    TB710FU_ACTION_SHUTDOWN
-#define ACTION_OPEN_TOOLS  ((TB710FU_MENU_ACTION)0xFE)
+typedef enum {
+  ACTION_BOOT,
+  ACTION_ANDROID,
+  ACTION_FASTBOOTD,
+  ACTION_FASTBOOT,
+  ACTION_EDL,
+  ACTION_SLOT_INFO,
+  ACTION_CDC,
+  ACTION_REBOOT,
+  ACTION_SHUTDOWN,
+  ACTION_BACK,
+  ACTION_OPEN_TOOLS
+} TB710FU_MENU_ACTION;
+
+STATIC EFI_HANDLE mBootVolume;
+STATIC BOOLEAN    mTargetReady;
+STATIC INTN       mTargetTimeout;
 
 STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL  *mGop;
 STATIC TB710FU_UI_SURFACE            mSurface;
@@ -65,8 +62,6 @@ STATIC TB710FU_BATTERY_PROTOCOL      *mBattery;
 STATIC TB710FU_PANEL_POWER_PROTOCOL  *mPanelPower;
 STATIC EFI_SERIAL_IO_PROTOCOL        *mSerial;
 
-STATIC TB710FU_MENU_CONFIG           mMenuConfig;
-STATIC TB710FU_MENU_ACTION           mDefaultAction;
 STATIC TB710FU_SLOT_INFO             mSlotInfo;
 STATIC BOOLEAN                       mSlotOk;
 STATIC UINT8                         mAndroidSlot;
@@ -286,26 +281,6 @@ CleanupGraphics (
 }
 
 STATIC
-BOOLEAN
-GetAndroidSlot (
-  OUT UINT8  *AndroidSlot
-  )
-{
-  UINT8  UefiSlot;
-
-  if (AndroidSlot == NULL) {
-    return FALSE;
-  }
-  *AndroidSlot = TB710FU_SLOT_UNKNOWN;
-
-  if (EFI_ERROR (Tb710fuSlotDetectUefiSlot (&UefiSlot))) {
-    return FALSE;
-  }
-  *AndroidSlot = (UefiSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A;
-  return TRUE;
-}
-
-STATIC
 VOID
 RefreshBatteryState (
   VOID
@@ -345,11 +320,14 @@ RefreshHardwareStatus (
 {
   TB710FU_TOUCH_STATE  TouchProbe;
 
+  mTargetReady   = Tb710fuTargetReady (mBootVolume, &mTargetTimeout);
   mSlotOk        = !EFI_ERROR (Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL));
-  mAndroidSlotOk = mSlotOk && GetAndroidSlot (&mAndroidSlot);
-  /* Android kernel now lives on ESP; valid ABL DTB (Handoff[1]) is the gate */
+  // ABL and both OS choices use A. Only query GPT for diagnostics.
+  mAndroidSlotOk = mSlotOk && (mSlotInfo.ActiveSlot == TB710FU_SLOT_A);
+  mAndroidSlot = mAndroidSlotOk ? TB710FU_SLOT_A : TB710FU_SLOT_UNKNOWN;
   mAndroidHandoffReady =
-    (((CONST UINT64 *)(UINTN)0x81CE4200ULL)[1] != 0);
+    (TB_HANDOFF->Dtb != 0) &&
+    Tb710fuPayloadPresent (mBootVolume, TB_ANDROID_PATH);
 
   mTouchReady = FALSE;
   if (mTouch != NULL) {
@@ -377,32 +355,6 @@ RefreshHardwareStatus (
 }
 
 STATIC
-CONST CHAR16 *
-ActionShortLabel (
-  IN TB710FU_MENU_ACTION  Action
-  )
-{
-  switch (Action) {
-    case ACTION_BOOT:
-      return L"Linux";
-    case ACTION_PERMANENT:
-      return L"Android";
-    case ACTION_FASTBOOT:
-      return L"Fastboot";
-    case ACTION_FASTBOOTD:
-      return L"Fastbootd";
-    case ACTION_RECOVERY:
-      return L"Recovery";
-    case ACTION_EDL:
-      return L"EDL 9008";
-    case ACTION_REBOOT:
-      return L"重启";
-    default:
-      return L"系统";
-  }
-}
-
-STATIC
 TB710FU_MENU_ACTION
 GetCardAction (
   IN UINT8  Page,
@@ -411,7 +363,7 @@ GetCardAction (
 {
   STATIC CONST TB710FU_MENU_ACTION  Page0[6] = {
     ACTION_BOOT,
-    ACTION_PERMANENT,
+    ACTION_ANDROID,
     ACTION_FASTBOOT,
     ACTION_OPEN_TOOLS,
     ACTION_REBOOT,
@@ -420,10 +372,10 @@ GetCardAction (
   STATIC CONST TB710FU_MENU_ACTION  Page1[6] = {
     ACTION_FASTBOOTD,
     ACTION_EDL,
-    ACTION_ONESHOT,
+    ACTION_SLOT_INFO,
     ACTION_CDC,
     ACTION_SHUTDOWN,
-    ACTION_RETIRED
+    ACTION_BACK
   };
 
   if (Index >= 6U) {
@@ -441,21 +393,20 @@ BuildPageCards (
   BOOLEAN  SlotAIsAndroid = mAndroidHandoffReady;
 
   if (mUiState.ActivePage == 0) {
-    // 0: UniXNU
     UnicodeSPrint (mSubBuf[0], sizeof (mSubBuf[0]), L"%s",
-                   (mDefaultAction == ACTION_BOOT) ? L"就绪 · 默认启动" : L"就绪 · 启动系统");
-    mUiState.Cards[0].Title     = L"Linux";
+                   mTargetReady ? L"就绪 · 默认启动" : L"不可用 · 请检查启动项");
+    mUiState.Cards[0].Title     = TB_TARGET_LABEL;
     mUiState.Cards[0].Subtitle  = mSubBuf[0];
     mUiState.Cards[0].Icon      = UI_ICON_UNIXNU;
     mUiState.Cards[0].IconColor = UI_COLOR_ACCENT_SOFT;
-    mUiState.Cards[0].Tone      = UI_STATUS_READY;
-    mUiState.Cards[0].Available = TRUE;
+    mUiState.Cards[0].Tone      = mTargetReady ? UI_STATUS_READY : UI_STATUS_DIM;
+    mUiState.Cards[0].Available = mTargetReady;
 
-    // 1: Android — direct handoff to the stock Android Image loaded from ESP \EFI\TB710FU\ANDROID.IMG
+    // 1: Android
     if (mAndroidHandoffReady) {
       UnicodeSPrint (mSubBuf[1], sizeof (mSubBuf[1]), L"就绪 · 启动安卓");
     } else {
-      UnicodeSPrint (mSubBuf[1], sizeof (mSubBuf[1]), L"不可用 · 未检出安卓");
+      UnicodeSPrint (mSubBuf[1], sizeof (mSubBuf[1]), L"不可用 · 检查启动项");
     }
     mUiState.Cards[1].Title     = L"Android";
     mUiState.Cards[1].Subtitle  = mSubBuf[1];
@@ -503,7 +454,7 @@ BuildPageCards (
     // Page 1: 高级工具与电源管理
     // 0: Fastbootd
     UnicodeSPrint (mSubBuf[0], sizeof (mSubBuf[0]), L"%s",
-                   SlotAIsAndroid ? L"就绪 · 用户模式" : L"不可用 · 未检出安卓");
+                   SlotAIsAndroid ? L"就绪 · 用户模式" : L"不可用 · 检查启动项");
     mUiState.Cards[0].Title     = L"Fastbootd";
     mUiState.Cards[0].Subtitle  = mSubBuf[0];
     mUiState.Cards[0].Icon      = UI_ICON_FASTBOOTD;
@@ -548,14 +499,13 @@ BuildPageCards (
     mUiState.Cards[4].Tone      = UI_STATUS_DANGER;
     mUiState.Cards[4].Available = TRUE;
 
-    // 5: 原「重设 A/B 槽位」已删除（单槽 + ESP 全内核，不再切槽）
-    UnicodeSPrint (mSubBuf[5], sizeof (mSubBuf[5]), L"单槽模式 · 无 A/B 切槽");
-    mUiState.Cards[5].Title     = L"已移除";
+    UnicodeSPrint (mSubBuf[5], sizeof (mSubBuf[5]), L"返回启动菜单");
+    mUiState.Cards[5].Title     = L"返回";
     mUiState.Cards[5].Subtitle  = mSubBuf[5];
     mUiState.Cards[5].Icon      = UI_ICON_RESET_SLOT;
     mUiState.Cards[5].IconColor = UI_COLOR_WARN;
-    mUiState.Cards[5].Tone      = UI_STATUS_DIM;
-    mUiState.Cards[5].Available = FALSE;
+    mUiState.Cards[5].Tone      = UI_STATUS_READY;
+    mUiState.Cards[5].Available = TRUE;
   }
 }
 
@@ -582,7 +532,7 @@ FullRedraw (
   )
 {
   mUiState.SecondsLeft = SecondsLeft;
-  UnicodeSPrint (mUiState.DefaultLabel, sizeof (mUiState.DefaultLabel), L"%s", ActionShortLabel (mDefaultAction));
+  UnicodeSPrint (mUiState.DefaultLabel, sizeof (mUiState.DefaultLabel), L"%s", TB_TARGET_LABEL);
   BuildPageCards ();
   UiRenderFull (&mSurface, &mUiState);
 }
@@ -704,11 +654,9 @@ CheckAndroidSlotA (
   VOID
   )
 {
-  /* Single-A-slot same-package boot_a: Android kernel lives in boot_a's
-   * BaseImage, not in the opposite A/B slot. Gate on the published handoff
-   * manifest instead of the legacy "UEFI in A -> Android in B" rule. */
+  /* The ESP route needs both the ABL DTB and the stock ARM64 Image. */
   if (!mAndroidHandoffReady) {
-    ShowToastAndWait (L"未检出安卓", UI_COLOR_DANGER, 2200);
+    ShowToastAndWait (L"安卓不可用", UI_COLOR_DANGER, 2200);
     return FALSE;
   }
   return TRUE;
@@ -760,14 +708,6 @@ BootToBootloaderFastboot (
   MenuPsciColdReset ();
   return EFI_SUCCESS;
 }
-
-#define TB_ANDROID_LOAD_ADDR      0x90000000ULL
-
-STATIC
-EFI_STATUS
-LoadEspAndroidImage (
-  OUT UINT64  *Entry
-  );
 
 STATIC
 EFI_STATUS
@@ -868,15 +808,14 @@ ShowSystemInfoModal (
   }
   Count++;
 
-  // 3. 安卓启动地址（boot_a 同包原厂安卓内核）
+  // 3. Android target
   UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"安卓启动");
   if (mAndroidHandoffReady) {
-    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"0x%lx · DTB 0x%lx",
-                   ((CONST UINT64 *)(UINTN)0x81CE4200ULL)[0],
-                   ((CONST UINT64 *)(UINTN)0x81CE4200ULL)[1]);
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"ESP · DTB 0x%lx",
+                   TB_HANDOFF->Dtb);
     Rows[Count].ValueColor = UI_COLOR_OK;
   } else {
-    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"未检出安卓");
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"安卓不可用");
     Rows[Count].ValueColor = UI_COLOR_WARN;
   }
   Count++;
@@ -953,7 +892,7 @@ ShowSystemInfoModal (
 
   // 9. 固件构建信息
   UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"固件构建");
-  UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"TB710FU Handoff · %a %a", __DATE__, __TIME__);
+  UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"TB710FU · %u GiB · Android + %s", (UINT32)TB710FU_RAM_GIB, TB_TARGET_LABEL);
   Rows[Count].ValueColor = UI_COLOR_SUBTEXT;
   Count++;
 
@@ -1149,9 +1088,9 @@ DoCdcTest (
   }
   AsciiSPrint (Buffer, sizeof (Buffer),
     "android_req: magic=0x%lx entry=0x%lx dtb=0x%lx\r\n",
-    ((CONST UINT64 *)(UINTN)0x81CE4400ULL)[2],
-    ((CONST UINT64 *)(UINTN)0x81CE4400ULL)[0],
-    ((CONST UINT64 *)(UINTN)0x81CE4400ULL)[1]);
+    TB_REQUEST->Magic,
+    TB_REQUEST->Entry,
+    TB_REQUEST->Dtb);
   SerialPrint (Buffer);
   SerialPrint ("== END DIAG ==\r\n");
   ShowToastAndWait (L"诊断结果已发送到串口", UI_COLOR_OK, 1600);
@@ -1159,130 +1098,75 @@ DoCdcTest (
 
 STATIC
 EFI_STATUS
-BootEspLinux (
-  VOID
-  )
+BootDefaultSystem (VOID)
 {
-  EFI_STATUS                       Status;
-  EFI_HANDLE                      *Handles = NULL;
-  UINTN                            Count = 0;
-  UINTN                            Index;
-  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
-  EFI_FILE_PROTOCOL               *Root;
-  EFI_FILE_PROTOCOL               *File;
-  EFI_DEVICE_PATH_PROTOCOL        *Dp;
-  EFI_HANDLE                       ImageHandle = NULL;
-  CHAR16                           Path[] = L"\\EFI\\BOOT\\BOOTAA64.EFI";
+  EFI_STATUS Status;
+  CHAR16 Message[96];
+  CHAR8 Log[128];
 
-  Status = gBS->LocateHandleBuffer (ByProtocol,
-                  &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
-  if (EFI_ERROR (Status) || Count == 0) {
-    SerialPrint ("ESP: no SimpleFileSystem volume\r\n");
-    return EFI_NOT_FOUND;
-  }
-  for (Index = 0; Index < Count; Index++) {
-    Status = gBS->HandleProtocol (Handles[Index],
-                   &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
-    if (EFI_ERROR (Status)) {
-      continue;
-    }
-    Status = Fs->OpenVolume (Fs, &Root);
-    if (EFI_ERROR (Status)) {
-      continue;
-    }
-    Status = Root->Open (Root, &File, Path, EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR (Status)) {
-      Root->Close (Root);
-      continue;
-    }
-    File->Close (File);
-    Root->Close (Root);
-    Dp = FileDevicePath (Handles[Index], Path);
-    if (Dp == NULL) {
-      continue;
-    }
-    Status = gBS->LoadImage (FALSE, gImageHandle, Dp, NULL, 0, &ImageHandle);
-    FreePool (Dp);
-    if (EFI_ERROR (Status)) {
-      SerialPrint ("ESP: LoadImage failed\r\n");
-      continue;
-    }
-    SerialPrint ("ESP: starting BOOTAA64.EFI\r\n");
-    return gBS->StartImage (ImageHandle, NULL, NULL);
-  }
-  SerialPrint ("ESP: \\EFI\\BOOT\\BOOTAA64.EFI not found\r\n");
-  return EFI_NOT_FOUND;
+  SerialPrint ("booting " TB_TARGET_NAME "...\r\n");
+  Status = Tb710fuStartTarget (mBootVolume);
+  AsciiSPrint (Log, sizeof (Log), TB_TARGET_NAME " returned %r; staying in menu\r\n", Status);
+  SerialPrint (Log);
+  UnicodeSPrint (Message, sizeof (Message), L"%s 启动失败 · %r", TB_TARGET_LABEL, Status);
+  ShowToastAndWait (Message, UI_COLOR_DANGER, 2400);
+  return Status;
 }
 
-#define TB_ANDROID_LOAD_MAX   0x2400000U   /* 36 MiB (Image is 0x21fba00) */
+STATIC
+BOOLEAN
+StockAndroidImage (
+  CONST UINT32 *Head,
+  UINTN        Bytes
+  )
+{
+  // Raw ARM64 Image from the same Android build as the vendor DTB/initrd.
+  // Match the upstream image or the 12 GiB ZUXOS 470 backup. Never treat
+  // an Android boot container or a truncated file as an executable image.
+  if ((Bytes < 0x40) || (Head[0x38 / 4] != 0x644D5241U)) {
+    return FALSE;
+  }
+  return ((Bytes == 0x21FBA00U) && (Head[1] == 0x146FA8CAU)) ||
+         ((Bytes == 0x21C9A00U) && (Head[1] == 0x146F28BBU));
+}
 
-/** Load the stock Android ARM64 Image from ESP into a fixed safe DRAM slot.
-  The stock Image's code2 at +4 is a PC-relative B to the real kernel stext
-  (ImageBase + 0x1BEA32B8), so it is position-independent and can be relocated
-  from boot_a's BaseImage to any 2 MiB-aligned address.
-**/
 STATIC
 EFI_STATUS
 LoadEspAndroidImage (
-  OUT UINT64  *Entry
+  OUT UINT64 *Entry
   )
 {
-  EFI_STATUS                       Status;
-  EFI_HANDLE                      *Handles = NULL;
-  UINTN                            Count = 0;
-  UINTN                            Index;
-  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
-  EFI_FILE_PROTOCOL               *Root;
-  EFI_FILE_PROTOCOL               *File;
-  CHAR16                           Path[] = L"\\EFI\\TB710FU\\ANDROID.IMG";
-  UINT64                           Size;
-  CONST UINT32                    *Head = (CONST UINT32 *)(UINTN)TB_ANDROID_LOAD_ADDR;
+  EFI_FILE_PROTOCOL *File;
+  UINT64 Bytes;
+  UINTN Size;
+  EFI_STATUS Status;
+  EFI_PHYSICAL_ADDRESS Base = TB_ANDROID_LOAD_ADDR;
+  CONST UINT32 *Head = (CONST UINT32 *)(UINTN)TB_ANDROID_LOAD_ADDR;
 
-  Status = gBS->LocateHandleBuffer (ByProtocol,
-                  &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
-  if (EFI_ERROR (Status) || (Count == 0)) {
-    SerialPrint ("ANDROID: no SimpleFileSystem volume\r\n");
-    return EFI_NOT_FOUND;
+  Status = Tb710fuOpenPayload (mBootVolume, TB_ANDROID_PATH, &File, &Bytes);
+  if (EFI_ERROR (Status)) {
+    return Status;
   }
-  for (Index = 0; Index < Count; Index++) {
-    Status = gBS->HandleProtocol (Handles[Index],
-                   &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
-    if (EFI_ERROR (Status)) {
-      continue;
-    }
-    Status = Fs->OpenVolume (Fs, &Root);
-    if (EFI_ERROR (Status)) {
-      continue;
-    }
-    Status = Root->Open (Root, &File, Path, EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR (Status)) {
-      Root->Close (Root);
-      continue;
-    }
-    Size = TB_ANDROID_LOAD_MAX;
-    Status = File->Read (File, &Size, (VOID *)(UINTN)TB_ANDROID_LOAD_ADDR);
+  if ((Bytes < 0x40) || (Bytes > TB_ANDROID_LOAD_MAX)) {
     File->Close (File);
-    Root->Close (Root);
-    if (EFI_ERROR (Status) || (Size < 0x40)) {
-      SerialPrint ("ANDROID: ESP read failed\r\n");
-      return EFI_LOAD_ERROR;
-    }
-    if ((Head[0x38 / 4] != 0x644D5241U) || (Head[1] != 0x146FA8CAU)) {
-      SerialPrint ("ANDROID: ESP image header mismatch\r\n");
-      return EFI_LOAD_ERROR;
-    }
-    *Entry = TB_ANDROID_LOAD_ADDR + 4;
-    {
-      CHAR8  Msg[160];
-      AsciiSPrint (Msg, sizeof (Msg),
-        "ANDROID: loaded ESP ANDROID.IMG at 0x%lx size=0x%lx entry=0x%lx\r\n",
-        (UINT64)TB_ANDROID_LOAD_ADDR, Size, *Entry);
-      SerialPrint (Msg);
-    }
-    return EFI_SUCCESS;
+    return EFI_BAD_BUFFER_SIZE;
   }
-  SerialPrint ("ANDROID: \\EFI\\TB710FU\\ANDROID.IMG not found\r\n");
-  return EFI_NOT_FOUND;
+  // RAM_Low0 is conventional memory. A failed macOS/GRUB attempt may
+  // have allocated pages here. Reserve the handoff range before copying.
+  Status = gBS->AllocatePages (AllocateAddress, EfiLoaderData, EFI_SIZE_TO_PAGES (TB_ANDROID_LOAD_MAX), &Base);
+  if (EFI_ERROR (Status)) {
+    File->Close (File);
+    return Status;
+  }
+  Size = (UINTN)Bytes;
+  Status = File->Read (File, &Size, (VOID *)(UINTN)TB_ANDROID_LOAD_ADDR);
+  File->Close (File);
+  if (EFI_ERROR (Status) || (Size != Bytes) || !StockAndroidImage (Head, Size)) {
+    gBS->FreePages (Base, EFI_SIZE_TO_PAGES (TB_ANDROID_LOAD_MAX));
+    return EFI_LOAD_ERROR;
+  }
+  *Entry = TB_ANDROID_LOAD_ADDR + 4;
+  return EFI_SUCCESS;
 }
 
 /** Request direct Android handoff from the first-stage MenuLauncher in boot_a.
@@ -1296,18 +1180,15 @@ BootAndroidHandoff (
   VOID
   )
 {
-  CONST UINT64  *Handoff = (CONST UINT64 *)(UINTN)0x81CE4200ULL;
-  UINT64        *Request = (UINT64 *)(UINTN)0x81CE4400ULL;
-  UINT64         Entry = 0;
-  UINT64         Dtb;
+  UINT64  Entry = 0;
+  UINT64  Dtb = TB_HANDOFF->Dtb;
 
-  Dtb = Handoff[1];
-  if (Dtb == 0) {
-    ShowToastAndWait (L"未检出安卓", UI_COLOR_DANGER, 2500);
+  if (!TbAndroidRangesValid (Dtb, TB_HANDOFF->DtbBytes, TB_HANDOFF->InitrdStart, TB_HANDOFF->InitrdEnd)) {
+    ShowToastAndWait (L"安卓不可用", UI_COLOR_DANGER, 2500);
     return EFI_NOT_FOUND;
   }
   if (EFI_ERROR (LoadEspAndroidImage (&Entry))) {
-    ShowToastAndWait (L"未检出安卓", UI_COLOR_DANGER, 2500);
+    ShowToastAndWait (L"安卓不可用", UI_COLOR_DANGER, 2500);
     return EFI_NOT_FOUND;
   }
 
@@ -1315,14 +1196,15 @@ BootAndroidHandoff (
     CHAR8  Msg[192];
 
     AsciiSPrint (Msg, sizeof (Msg),
-      "ANDROID: ENTRY=0x%lx DTB=0x%lx BASE=0x%lx MANIFEST=0x%lx\r\n",
-      Entry, Dtb, (UINT64)TB_ANDROID_LOAD_ADDR, Handoff[3]);
+      "ANDROID: ENTRY=0x%lx DTB=0x%lx BASE=0x%lx INITRD=0x%lx\r\n",
+      Entry, Dtb, (UINT64)TB_ANDROID_LOAD_ADDR, TB_HANDOFF->InitrdStart);
     SerialPrint (Msg);
   }
-  Request[0] = Entry;
-  Request[1] = Dtb;
-  Request[2] = 0x544E4441524F414CULL;  // "ANDROID" magic
-  Request[3] = (UINT64)TB_ANDROID_LOAD_ADDR;
+  TB_REQUEST->Entry = Entry;
+  TB_REQUEST->Dtb   = Dtb;
+  TB_REQUEST->Base  = TB_ANDROID_LOAD_ADDR;
+  MemoryFence ();
+  TB_REQUEST->Magic = TB_ANDROID_REQ_MAGIC;
   mAndroidHandoffRequested = TRUE;
   CleanupGraphics ();
   return EFI_SUCCESS;
@@ -1336,22 +1218,22 @@ ExecuteAction (
 {
   switch (Action) {
     case ACTION_BOOT:
-      return BootEspLinux ();
-    case ACTION_PERMANENT:
+      return BootDefaultSystem ();
+    case ACTION_ANDROID:
       return BootAndroidHandoff ();
     case ACTION_FASTBOOTD:
       return BootToFastbootd ();
     case ACTION_FASTBOOT:
       return BootToBootloaderFastboot ();
-    case ACTION_RECOVERY:
-      return EFI_UNSUPPORTED;  /* Recovery retired 2026-12-27 */
     case ACTION_EDL:
       return BootToEdl ();
-    case ACTION_ONESHOT:
+    case ACTION_SLOT_INFO:
       ShowSystemInfoModal ();
       return EFI_SUCCESS;
-    case ACTION_RETIRED:
-      return EFI_UNSUPPORTED;  /* A/B slot switching removed in single-slot mode */
+    case ACTION_BACK:
+      mUiState.ActivePage = 0;
+      mUiState.SelectedIndex = 0;
+      return EFI_SUCCESS;
     case ACTION_CDC:
       DoCdcTest ();
       return EFI_SUCCESS;
@@ -1374,10 +1256,13 @@ SerialDispatch (
   )
 {
   if ((AsciiStrCmp (Command, "help") == 0) || (AsciiStrCmp (Command, "?") == 0)) {
-    SerialPrint ("commands: boot | android | fastbootd | fastboot | recovery | edl | diag | slot | reboot | shutdown | help\r\n");
+    SerialPrint ("commands: boot | " TB_TARGET_NAME " | android | fastbootd | fastboot | edl | diag | slot | reboot | shutdown | help\r\n");
     return FALSE;
-  } else if ((AsciiStrCmp (Command, "boot") == 0) || (AsciiStrCmp (Command, "xnu") == 0)) {
-    SerialPrint ("booting ESP Linux...\r\n");
+  } else if ((AsciiStrCmp (Command, "boot") == 0) ||
+#if TB710FU_MACOS
+             (AsciiStrCmp (Command, "xnu") == 0) ||
+#endif
+             (AsciiStrCmp (Command, TB_TARGET_NAME) == 0)) {
     mSerialRequestedBoot = TRUE;
     return FALSE;
   } else if (AsciiStrCmp (Command, "android") == 0) {
@@ -1389,14 +1274,8 @@ SerialDispatch (
     (VOID)BootToFastbootd ();
     return TRUE;
   } else if ((AsciiStrCmp (Command, "fastboot") == 0) || (AsciiStrCmp (Command, "bootloader") == 0)) {
-    SerialPrint ("writing bootonce-bootloader...\r\n");
+    SerialPrint ("entering fastboot...\r\n");
     (VOID)BootToBootloaderFastboot ();
-    return TRUE;
-  } else if (AsciiStrCmp (Command, "recovery") == 0) {
-    SerialPrint ("recovery: retired\r\n");
-    return TRUE;
-  } else if (AsciiStrCmp (Command, "resetslot") == 0) {
-    SerialPrint ("resetslot: retired (single-slot ESP boot)\r\n");
     return TRUE;
   } else if ((AsciiStrCmp (Command, "edl") == 0) || (AsciiStrCmp (Command, "9008") == 0)) {
     SerialPrint ("entering EDL...\r\n");
@@ -1481,74 +1360,6 @@ SerialPoll (
   }
 
   mSerialPolling = FALSE;
-}
-
-STATIC
-TB710FU_MENU_ACTION
-ResolveConfiguredDefault (
-  OUT UINT8  *DefaultPage,
-  OUT UINTN  *DefaultCard
-  )
-{
-  UINTN  Idx;
-
-  *DefaultPage = 0;
-  *DefaultCard = 0;
-
-  if (!mMenuConfig.Found || (mMenuConfig.DefaultId[0] == '\0')) {
-    return ACTION_BOOT;
-  }
-
-  if ((AsciiStrCmp (mMenuConfig.DefaultId, "android") == 0) ||
-      (AsciiStrCmp (mMenuConfig.DefaultId, "permanent") == 0))
-  {
-    *DefaultPage = 0;
-    *DefaultCard = 1;
-    return ACTION_PERMANENT;
-  }
-  if ((AsciiStrCmp (mMenuConfig.DefaultId, "fastboot") == 0) ||
-      (AsciiStrCmp (mMenuConfig.DefaultId, "bootloader") == 0))
-  {
-    *DefaultPage = 0;
-    *DefaultCard = 2;
-    return ACTION_FASTBOOT;
-  }
-  if (AsciiStrCmp (mMenuConfig.DefaultId, "recovery") == 0) {
-    *DefaultPage = 0;
-    *DefaultCard = 3;
-    return ACTION_RECOVERY;
-  }
-  if (AsciiStrCmp (mMenuConfig.DefaultId, "fastbootd") == 0) {
-    *DefaultPage = 1;
-    *DefaultCard = 0;
-    return ACTION_FASTBOOTD;
-  }
-  if ((AsciiStrCmp (mMenuConfig.DefaultId, "edl") == 0) ||
-      (AsciiStrCmp (mMenuConfig.DefaultId, "9008") == 0))
-  {
-    *DefaultPage = 1;
-    *DefaultCard = 1;
-    return ACTION_EDL;
-  }
-
-  for (Idx = 0; Idx < mMenuConfig.Count; Idx++) {
-    if (AsciiStrCmp (mMenuConfig.Items[Idx].Id, mMenuConfig.DefaultId) == 0) {
-      TB710FU_MENU_ACTION  Act = mMenuConfig.Items[Idx].Action;
-      if (Act == ACTION_PERMANENT) {
-        *DefaultPage = 0;
-        *DefaultCard = 1;
-      } else if (Act == ACTION_FASTBOOT) {
-        *DefaultPage = 0;
-        *DefaultCard = 2;
-      } else if (Act == ACTION_RECOVERY) {
-        *DefaultPage = 0;
-        *DefaultCard = 3;
-      }
-      return Act;
-    }
-  }
-
-  return ACTION_BOOT;
 }
 
 STATIC
@@ -1975,15 +1786,18 @@ UefiMain (
   CHAR16               ConfirmQuestion[128];
   CHAR16               ConfirmDetail[128];
 
+  // A copied MENU.EFI for another RAM size or OS must not start a payload.
+  if (TB_HANDOFF->Profile != TB_MENU_PROFILE) {
+    return EFI_INCOMPATIBLE_VERSION;
+  }
   gBS->LocateProtocol (&gEfiSerialIoProtocolGuid, NULL, (VOID **)&mSerial);
   if (mSerial != NULL) {
-    SerialPrint ("\r\n== TB710FU UEFI Menu ready (type help) ==\r\n");
+    SerialPrint ("\r\n== TB710FU ESP " TB_TARGET_NAME " " TB_RAM_LABEL " GiB (type help) ==\r\n");
   }
 
   Status = InitGraphics ();
   if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "Tb710fuMenu: 显示不可用 (%r)，直接放行启动\n", Status));
-    return EFI_SUCCESS;
+    return Tb710fuStartTarget (Tb710fuBootVolume ());
   }
 
   gBS->LocateProtocol (&gTb710fuKeyProtocolGuid, NULL, (VOID **)&mKeys);
@@ -1996,40 +1810,28 @@ UefiMain (
   }
 
   ZeroMem (&mUiState, sizeof (mUiState));
-  ZeroMem (&mMenuConfig, sizeof (mMenuConfig));
-  (VOID)Tb710fuMenuLoadConfig (&mMenuConfig);
+  mBootVolume    = Tb710fuBootVolume ();
+  mTargetTimeout = (INTN)PcdGet16 (PcdMenuTimeoutSeconds);
   RefreshHardwareStatus ();
 
   {
     TB710FU_KEY_STATE  BootKeys;
-    BOOLEAN            ForceMenu = FALSE;
-    UINT8              DefPage   = 0;
-    UINTN              DefCard   = 0;
+    BOOLEAN            ForceMenu = !mTargetReady;
 
-    mDefaultAction         = ResolveConfiguredDefault (&DefPage, &DefCard);
-    mUiState.ActivePage    = DefPage;
-    mUiState.SelectedIndex = DefCard;
+    // The build selects the secondary OS. A config or timeout cannot
+    // activate Android, write a boot slot or enter a maintenance action.
+    mUiState.ActivePage    = 0;
+    mUiState.SelectedIndex = 0;
 
     ZeroMem (&BootKeys, sizeof (BootKeys));
     if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &BootKeys))) {
-      ForceMenu = BootKeys.VolumeUp || BootKeys.VolumeDown;
+      ForceMenu = ForceMenu || BootKeys.VolumeUp || BootKeys.VolumeDown;
     }
 
-    if (ForceMenu) {
-      TimeoutMs = 0U;
-    } else if (mMenuConfig.HasTimeout) {
-      if (mMenuConfig.Timeout < 0) {
-        TimeoutMs = 0U;
-      } else {
-        UINT32  Sec = (UINT32)mMenuConfig.Timeout;
-        if ((Sec > 0U) && (Sec < 5U)) {
-          Sec = 5U;
-        }
-        TimeoutMs = Sec * 1000U;
-      }
-    } else {
-      TimeoutMs = (UINT32)PcdGet16 (PcdMenuTimeoutSeconds) * 1000U;
-    }
+    // A zero/negative timeout leaves the picker open. Always allow time
+    // for a button press on automatic boots.
+    TimeoutMs = (ForceMenu || (mTargetTimeout <= 0)) ? 0 :
+                (UINT32)MIN (MAX (mTargetTimeout, 3), 3600) * 1000U;
   }
 
   ElapsedMs            = 0U;
@@ -2150,6 +1952,12 @@ UefiMain (
         }
 
         PendingAction = GetCardAction (mUiState.ActivePage, mUiState.SelectedIndex);
+        if (!mUiState.Cards[mUiState.SelectedIndex].Available) {
+          ShowToastAndWait (L"不可用，请检查启动项", UI_COLOR_WARN, 1800);
+          RefreshHardwareStatus ();
+          FullRedraw (0xFFFFFFFFU);
+          continue;
+        }
 
         if (PendingAction == ACTION_OPEN_TOOLS) {
           mUiState.ActivePage    = 1;
@@ -2157,12 +1965,6 @@ UefiMain (
           FullRedraw (0xFFFFFFFFU);
           mLastEdges = Now;
           continue;
-        }
-
-        if (PendingAction == ACTION_BOOT) {
-          mLastEdges = Now;
-          CleanupGraphics ();
-          return BootEspLinux ();
         }
 
         if ((PendingAction == ACTION_EDL) ||
@@ -2266,14 +2068,18 @@ UefiMain (
     {
       BOOLEAN  SerialActive = FALSE;
       BOOLEAN  NeedRedraw   = FALSE;
-      SerialPoll (&SerialActive, &NeedRedraw);
+      if (!PendingConfirm) {
+        SerialPoll (&SerialActive, &NeedRedraw);
+      }
       if (mSerialRequestedBoot) {
-        CleanupGraphics ();
-        return BootEspLinux ();
+        mSerialRequestedBoot = FALSE;
+        (VOID)BootDefaultSystem ();
+        NeedRedraw = TRUE;
       }
       if (mSerialRequestedAndroid) {
-        CleanupGraphics ();
-        return BootAndroidHandoff ();
+        mSerialRequestedAndroid = FALSE;
+        (VOID)BootAndroidHandoff ();
+        NeedRedraw = TRUE;
       }
       if (mAndroidHandoffRequested) {
         return EFI_SUCCESS;
@@ -2299,30 +2105,13 @@ UefiMain (
 
     // 自动倒计时到期执行默认动作
     if (!PendingConfirm && (TimeoutMs != 0U) && (ElapsedMs >= TimeoutMs)) {
-      DEBUG ((DEBUG_INFO, "Tb710fuMenu: 超时无操作，执行默认动作 %u\n", mDefaultAction));
-      if (mDefaultAction == ACTION_BOOT) {
-        CleanupGraphics ();
-        return BootEspLinux ();
-      }
-      Status = ExecuteAction (mDefaultAction);
-      if (mAndroidHandoffRequested) {
-        return EFI_SUCCESS;
-      }
-      if (EFI_ERROR (Status)) {
-        DEBUG ((DEBUG_WARN, "Tb710fuMenu: 默认动作失败 (%r)，暂停自动执行\n", Status));
-        TimeoutMs   = 0U;
-        LastSeconds = 0xFFFFFFFFU;
-        FullRedraw (0xFFFFFFFFU);
-      } else if ((mDefaultAction != ACTION_ONESHOT) &&
-                 (mDefaultAction != ACTION_CDC))
-      {
-        CleanupGraphics ();
-        return EFI_SUCCESS;
-      } else {
-        TimeoutMs   = 0U;
-        LastSeconds = 0xFFFFFFFFU;
-        FullRedraw (0xFFFFFFFFU);
-      }
+      DEBUG ((DEBUG_INFO, "Tb710fuMenu: timeout -> %a\n", TB_TARGET_NAME));
+      TimeoutMs = 0U;
+      LastSeconds = 0xFFFFFFFFU;
+      (VOID)BootDefaultSystem ();
+      RefreshHardwareStatus ();
+      FullRedraw (LastSeconds);
+      ResetInputLatch ();
     }
 
     // 仅在倒计时秒数真正变化或每 5 秒刷新电量时局刷顶栏，零多余重绘

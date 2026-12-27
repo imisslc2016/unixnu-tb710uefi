@@ -1,5 +1,7 @@
 # 单槽 + ESP 全内核引导 + 引导阶段关机充电
 
+> 这是上游 `76d7a53` 的 Android、Linux 和 KPMF 实测记录，保留原文供查阅。当前分支的 12 GiB、macOS、16 KiB 内核与独立 BootShim 方案见[构建与打包说明](../README.md)。本文中的部署命令和测试结论仅适用于当时的设备配置。
+
 > 本分支 `feat/single-slot-esp-boot` 相对 `main` 的**工作机制改进**，已在 TB710FU（SM8650Q-AB，
 > 仅 A 槽可启动的实机配置）上完成 Android / Linux / 关机充电三条路径端到端验证。
 > 上游 `main` 的“菜单常驻 + 模块回票”双槽闭环已在本分支**整段删除**；

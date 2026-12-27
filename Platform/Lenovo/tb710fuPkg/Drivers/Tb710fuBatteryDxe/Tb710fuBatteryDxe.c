@@ -443,7 +443,7 @@ BatteryGetInfo (
     Info->AdapterPresent = Adapter;
   }
 
-  if (ChargeState == Tb710fuChargeNoAdapter) {
+  if (Info->ChargeState == Tb710fuChargeNoAdapter) {
     mLastValidPowerMw = 0;
   }
   (VOID)ReadChargerPowerMw (&Info->PowerMw);
