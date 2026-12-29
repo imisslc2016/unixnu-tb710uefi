@@ -8,8 +8,23 @@
 typedef enum {
   TbBootUnspecified,
   TbBootNormal,
-  TbBootKeepCharger
+  TbBootKeepCharger,
+  TbBootConflict,
+  TbBootInvalid
 } TB_BOOT_INTENT;
+
+STATIC
+TB_BOOT_INTENT
+TbMergeIntent (IN TB_BOOT_INTENT A, IN TB_BOOT_INTENT B)
+{
+  if ((A == TbBootInvalid) || (B == TbBootInvalid)) {
+    return TbBootInvalid;
+  }
+  if ((A == TbBootUnspecified) || (A == B)) {
+    return B;
+  }
+  return (B == TbBootUnspecified) ? A : TbBootConflict;
+}
 
 // The caller supplies a single argument (or one bootconfig line). Do not
 // treat a prefix, a substring in another option or conflicting modes as normal.
@@ -43,7 +58,7 @@ TbBootField (
     Pos++;
   }
   if ((Pos == Size) || (Text[Pos++] != '=')) {
-    return TbBootKeepCharger;
+    return TbBootInvalid;
   }
   while ((Pos < Size) && ((Text[Pos] == ' ') || (Text[Pos] == '\t'))) {
     Pos++;
@@ -56,17 +71,31 @@ TbBootField (
     Pos++;
     Size--;
   }
+  if (Pos == Size) {
+    return TbBootInvalid;
+  }
   if (IsMode) {
-    return ((Size - Pos == 6) && (CompareMem (Text + Pos, "normal", 6) == 0)) ?
-           TbBootNormal : TbBootKeepCharger;
+    if ((Size - Pos == 6) && (CompareMem (Text + Pos, "normal", 6) == 0)) {
+      return TbBootNormal;
+    }
+    return ((Size - Pos == 7) && (CompareMem (Text + Pos, "charger", 7) == 0)) ?
+           TbBootKeepCharger : TbBootInvalid;
   }
   if (((Size - Pos == 6) && (CompareMem (Text + Pos, "reboot", 6) == 0)) ||
       ((Size - Pos == 8) && (CompareMem (Text + Pos, "powerkey", 8) == 0))) {
     return TbBootNormal;
   }
-  if (((Size - Pos >= 7) && (CompareMem (Text + Pos, "charger", 7) == 0)) ||
+  if (((Size - Pos == 7) && (CompareMem (Text + Pos, "charger", 7) == 0)) ||
       ((Size - Pos == 3) && (CompareMem (Text + Pos, "usb", 3) == 0))) {
     return TbBootKeepCharger;
+  }
+  if ((Size - Pos > 7) && (CompareMem (Text + Pos, "charger", 7) == 0)) {
+    return TbBootInvalid;
+  }
+  // A qualified reboot is not permission to autostart an OS. Keep the
+  // selector available rather than interpreting it as a cable insertion.
+  if ((Size - Pos >= 7) && (CompareMem (Text + Pos, "reboot,", 7) == 0)) {
+    return TbBootConflict;
   }
   return TbBootUnspecified;
 }
@@ -87,7 +116,7 @@ TbScanBootFields (
   for (Pos = 0; Pos <= Size; Pos++) {
     if (Pos != Size) {
       if (Text[Pos] == 0) {
-        return TbBootKeepCharger;
+        return TbBootInvalid;
       }
       if (Text[Pos] == '"') {
         Quoted = !Quoted;
@@ -98,12 +127,10 @@ TbScanBootFields (
       }
     }
     TB_BOOT_INTENT Field = TbBootField (Text + Start, Pos - Start);
-    if (Field > Result) {
-      Result = Field;
-    }
+    Result = TbMergeIntent (Result, Field);
     Start = Pos + 1;
   }
-  return Quoted ? TbBootKeepCharger : Result;
+  return Quoted ? TbBootInvalid : Result;
 }
 
 // Android 12+ can move androidboot.* from /chosen/bootargs to the
@@ -134,13 +161,13 @@ TbInitrdIntent (
   CopyMem (&Length, Initrd + End, 4);
   CopyMem (&Checksum, Initrd + End + 4, 4);
   if ((Length == 0) || (Length > End) || (Length > 32768U)) {
-    return TbBootKeepCharger;
+    return TbBootInvalid;
   }
   for (Pos = End - Length; Pos < End; Pos++) {
     Sum += Initrd[Pos];
   }
   if (Sum != Checksum) {
-    return TbBootKeepCharger;
+    return TbBootInvalid;
   }
   Pos = End - Length;
   while ((End > Pos) && (Initrd[End-1] == 0)) {
@@ -150,8 +177,8 @@ TbInitrdIntent (
 }
 
 STATIC
-BOOLEAN
-MenuExplicitBoot (
+TB_BOOT_INTENT
+TbAblIntent (
   IN CONST CHAR8 *Args,
   IN UINTN       Len,
   IN TB_BOOT_INTENT Config
@@ -160,12 +187,47 @@ MenuExplicitBoot (
   TB_BOOT_INTENT Cmd = TbBootUnspecified;
   if (Args != NULL) {
     if ((Len == 0) || (Args[Len - 1] != 0)) {
-      return FALSE;
+      return TbBootInvalid;
     }
     Cmd = TbScanBootFields (Args, Len - 1, FALSE);
   }
-  return (Cmd != TbBootKeepCharger) && (Config != TbBootKeepCharger) &&
-         ((Cmd == TbBootNormal) || (Config == TbBootNormal));
+  return TbMergeIntent (Cmd, Config);
+}
+
+typedef enum {
+  TbMenuNormal,        // normal slot and timeout policy
+  TbMenuHold,          // interactive only
+  TbMenuChargeWindow   // interactive, then verify VBUS again before charging
+} TB_MENU_PATH;
+
+#define TB_CHARGE_WINDOW_MS  8000U
+#define TB_CHARGE_DIM_MS    15000U
+
+// Voltage is positive evidence only. Zero, an ADC error or a transient
+// during cable negotiation must never authorize automatic OS handoff.
+STATIC
+BOOLEAN
+TbVbusPresent (IN UINT32 Millivolts)
+{
+  return (Millivolts >= 4000U) && (Millivolts <= 22000U);
+}
+
+STATIC
+TB_MENU_PATH
+TbMenuPath (
+  IN BOOLEAN        ChargerPon,
+  IN TB_BOOT_INTENT Intent,
+  IN UINT32         UsbMv
+  )
+{
+  if (!ChargerPon || (Intent == TbBootNormal)) {
+    return TbMenuNormal;
+  }
+  if (((Intent == TbBootKeepCharger) || (Intent == TbBootUnspecified)) &&
+      TbVbusPresent (UsbMv)) {
+    return TbMenuChargeWindow;
+  }
+  return TbMenuHold;
 }
 
 #endif

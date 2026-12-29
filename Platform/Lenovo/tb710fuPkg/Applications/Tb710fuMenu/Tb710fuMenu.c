@@ -27,6 +27,8 @@
 #include <Library/DevicePathLib.h>
 
 #include "Library/Tb710fuBootSlotLib.h"
+#include "Library/Tb710fuAdc5.h"
+#include "Tb710fuChargerBoot.h"
 #include "Protocol/Tb710fuBattery.h"
 #include "Protocol/Tb710fuKey.h"
 #include "Protocol/Tb710fuTouch.h"
@@ -52,6 +54,7 @@ typedef enum {
 STATIC EFI_HANDLE mBootVolume;
 STATIC BOOLEAN    mTargetReady;
 STATIC INTN       mTargetTimeout;
+STATIC TB_MENU_PATH mBootPath;
 
 STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL  *mGop;
 STATIC TB710FU_UI_SURFACE            mSurface;
@@ -404,7 +407,8 @@ BuildPageCards (
       }
     } else {
       UnicodeSPrint (mSubBuf[0], sizeof (mSubBuf[0]), L"%s",
-                     mTargetReady ? L"就绪 · 默认启动" : L"不可用 · 请检查启动项");
+                     !mTargetReady ? L"不可用 · 请检查启动项" :
+                     (mBootPath == TbMenuNormal ? L"就绪 · 默认启动" : L"就绪"));
     }
     mUiState.Cards[0].Title     = TB_TARGET_LABEL;
     mUiState.Cards[0].Subtitle  = mSubBuf[0];
@@ -544,7 +548,8 @@ FullRedraw (
   )
 {
   mUiState.SecondsLeft = SecondsLeft;
-  UnicodeSPrint (mUiState.DefaultLabel, sizeof (mUiState.DefaultLabel), L"%s", TB_TARGET_LABEL);
+  UnicodeSPrint (mUiState.DefaultLabel, sizeof (mUiState.DefaultLabel), L"%s",
+                 mBootPath == TbMenuChargeWindow ? L"关机充电" : TB_TARGET_LABEL);
   BuildPageCards ();
   UiRenderFull (&mSurface, &mUiState);
 }
@@ -585,7 +590,7 @@ ShowToastAndWait (
 // ------------------------- 输入采样 -------------------------
 //
 STATIC
-VOID
+BOOLEAN
 PollEdges (
   OUT EDGES    *Now,
   OUT BOOLEAN  *TouchTap,
@@ -595,6 +600,7 @@ PollEdges (
 {
   TB710FU_KEY_STATE    Keys;
   TB710FU_TOUCH_STATE  Touch;
+  BOOLEAN              KeysReady = FALSE;
 
   ZeroMem (Now, sizeof (*Now));
   *TouchTap = FALSE;
@@ -603,6 +609,7 @@ PollEdges (
 
   if (mKeys != NULL) {
     if (!EFI_ERROR (mKeys->Poll (mKeys, &Keys))) {
+      KeysReady       = TRUE;
       Now->Power      = Keys.Power;
       Now->VolumeUp   = Keys.VolumeUp;
       Now->VolumeDown = Keys.VolumeDown;
@@ -645,6 +652,7 @@ PollEdges (
       }
     }
   }
+  return KeysReady;
 }
 
 STATIC
@@ -1604,44 +1612,94 @@ ChgBaselinePct (
   return (Pct > 100) ? 100U : (UINT32)Pct;
 }
 
-#include "Tb710fuChargerBoot.h"
-
+// Emit only a fixed failure category. Never log bootargs or bootconfig.
 STATIC
-BOOLEAN
-MenuAblNormalBoot (VOID)
+TB_BOOT_INTENT
+MenuAblBootIntent (OUT CONST CHAR8 **Failure)
 {
-  VOID        *Dtb = (VOID *)(UINTN)TB_HANDOFF->Dtb;
-  UINT8       *Initrd = (UINT8 *)(UINTN)TB_HANDOFF->InitrdStart;
-  INT32       Chosen;
-  INT32       Length = 0;
-  UINTN       Bytes;
-  CONST CHAR8 *Args;
+  VOID           *Dtb = (VOID *)(UINTN)TB_HANDOFF->Dtb;
+  UINT8          *Initrd = (UINT8 *)(UINTN)TB_HANDOFF->InitrdStart;
+  INT32          Chosen;
+  INT32          Length = 0;
+  UINTN          Bytes;
+  CONST CHAR8    *Args;
+  TB_BOOT_INTENT Config;
+  TB_BOOT_INTENT Result;
+
   if (!TbAndroidRangesValid (TB_HANDOFF->Dtb, TB_HANDOFF->DtbBytes,
-                             TB_HANDOFF->InitrdStart, TB_HANDOFF->InitrdEnd) ||
-      (CalculateCrc32 (Dtb, (UINTN)TB_HANDOFF->DtbBytes) != TB_HANDOFF->DtbCrc) ||
-      (FdtCheckHeader (Dtb) != 0) || (FdtTotalSize (Dtb) != TB_HANDOFF->DtbBytes)) {
-    return FALSE;
+                             TB_HANDOFF->InitrdStart, TB_HANDOFF->InitrdEnd)) {
+    *Failure = (Dtb == NULL) ? "handoff" : "ranges";
+    return TbBootInvalid;
+  }
+  if (CalculateCrc32 (Dtb, (UINTN)TB_HANDOFF->DtbBytes) != TB_HANDOFF->DtbCrc) {
+    *Failure = "dtb_crc";
+    return TbBootInvalid;
+  }
+  if ((FdtCheckHeader (Dtb) != 0) || (FdtTotalSize (Dtb) != TB_HANDOFF->DtbBytes)) {
+    *Failure = "fdt";
+    return TbBootInvalid;
   }
   Chosen = FdtPathOffset (Dtb, "/chosen");
   if (Chosen < 0) {
-    return FALSE;
+    *Failure = "chosen";
+    return TbBootInvalid;
   }
   Bytes = (UINTN)(TB_HANDOFF->InitrdEnd - TB_HANDOFF->InitrdStart);
   if (CalculateCrc32 (Initrd, Bytes) != TB_HANDOFF->InitrdCrc) {
-    return FALSE;
+    *Failure = "initrd_crc";
+    return TbBootInvalid;
   }
   Args = FdtGetProp (Dtb, Chosen, "bootargs", &Length);
   if (((Args == NULL) && (Length != -1)) || ((Args != NULL) && (Length <= 0))) {
-    return FALSE;
+    *Failure = "property";
+    return TbBootInvalid;
   }
-  return MenuExplicitBoot (Args, (Args == NULL) ? 0 : (UINTN)Length,
-                           TbInitrdIntent (Initrd, Bytes));
+  Config = TbInitrdIntent (Initrd, Bytes);
+  if (Config == TbBootInvalid) {
+    *Failure = "bootconfig";
+    return TbBootInvalid;
+  }
+  Result = TbAblIntent (Args, (Args == NULL) ? 0 : (UINTN)Length, Config);
+  *Failure = (Result == TbBootInvalid) ? "bootargs" : "none";
+  return Result;
 }
 
-/** Off-mode charging UI in first-stage UEFI: never boots Linux, never shows
-  the menu until long power or a volume key. Short power toggles the
-  backlight. An explicit ABL boot takes priority over stale PON events.
-**/
+// The installed battery DXE deliberately caches USB input power for the
+// top bar. Only a fresh USB_SNS_V_16 measurement can arm off-mode charging.
+// This is the same ADC conversion as the DXE, never a charger setting.
+STATIC
+UINT32
+MenuUsbMv (VOID)
+{
+  UINT16 Raw;
+  if (EFI_ERROR (Tb710fuPmicInitialize ()) ||
+      EFI_ERROR (Adc5ReadChannel (ADC5_USB_SNS_V_16, TRUE, &Raw)) ||
+      (Raw > 0x70E4U)) {
+    return MAX_UINT32;
+  }
+  return AdcCodeToMicrovolts (Raw) * 16U / 1000U;
+}
+
+STATIC
+VOID
+PrintEntry (
+  IN BOOLEAN        Pon,
+  IN TB_BOOT_INTENT Intent,
+  IN UINT32         UsbMv,
+  IN UINT32         TimeoutMs,
+  IN CONST CHAR8    *Failure
+  )
+{
+  CHAR8 Line[144];
+  AsciiSPrint (Line, sizeof (Line),
+               "ENTRY: pon=%u abl=%u usb_mv=%u valid=%u path=%u timeout_ms=%u fail=%a\r\n",
+               Pon, (UINT32)Intent, UsbMv == MAX_UINT32 ? 0U : UsbMv,
+               UsbMv != MAX_UINT32, (UINT32)mBootPath, TimeoutMs, Failure);
+  SerialPrint (Line);
+}
+
+/** Off-mode charging UI. Volume keys or a long power press return
+    directly to the picker. Short power toggles the backlight. */
 STATIC
 EFI_STATUS
 RunUefiChargerUi (
@@ -1869,7 +1927,13 @@ UefiMain (
   INT32                TapY;
   EDGES                Now;
   BOOLEAN              PendingConfirm;
-  BOOLEAN              FromCharger = FALSE;
+  BOOLEAN              ChargerPon;
+  BOOLEAN              RepeatedEntry = FALSE;
+  BOOLEAN              Dimmed = FALSE;
+  BOOLEAN              SwallowTouch = FALSE;
+  TB_BOOT_INTENT       Intent = TbBootUnspecified;
+  CONST CHAR8          *AblFailure = "none";
+  UINT32               UsbMv = MAX_UINT32;
   TB710FU_MENU_ACTION  PendingAction;
   BOOLEAN              YesSelected;
   BOOLEAN              DangerConfirm;
@@ -1886,8 +1950,13 @@ UefiMain (
     SerialPrint ("\r\n== TB710FU ESP " TB_TARGET_NAME " " TB_RAM_LABEL " GiB (type help) ==\r\n");
   }
 
+  ChargerPon = ((volatile UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] == TB_CHARGER_MODE_MAGIC;
   Status = InitGraphics ();
   if (EFI_ERROR (Status)) {
+    // Do not hand an uncertain charge boot to an OS or the Linux fallback.
+    if (ChargerPon) {
+      return EFI_ABORTED;
+    }
     return Tb710fuStartTarget (Tb710fuBootVolume ());
   }
 
@@ -1896,18 +1965,14 @@ UefiMain (
   gBS->LocateProtocol (&gTb710fuBatteryProtocolGuid, NULL, (VOID **)&mBattery);
   gBS->LocateProtocol (&gTb710fuPanelPowerProtocolGuid, NULL, (VOID **)&mPanelPower);
 
-  if (((CONST UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] == TB_CHARGER_MODE_MAGIC) {
-    if (MenuAblNormalBoot ()) {
-      SerialPrint ("PON charger overridden by explicit ABL normal boot\r\n");
-      ((UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] = 0;
-    } else {
-      FromCharger = TRUE;
-      Status = RunUefiChargerUi ();
-      if (EFI_ERROR (Status)) {
-        return Status;
-      }
+  if (ChargerPon) {
+    ((volatile UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] = 0;
+    Intent = MenuAblBootIntent (&AblFailure);
+    if ((Intent == TbBootUnspecified) || (Intent == TbBootKeepCharger)) {
+      UsbMv = MenuUsbMv ();
     }
   }
+  mBootPath = TbMenuPath (ChargerPon, Intent, UsbMv);
 
   ZeroMem (&mUiState, sizeof (mUiState));
   mBootVolume    = Tb710fuBootVolume ();
@@ -1916,24 +1981,30 @@ UefiMain (
 
   {
     TB710FU_KEY_STATE  BootKeys;
-    BOOLEAN            ForceMenu = FromCharger || !mTargetReady ||
+    BOOLEAN            ForceMenu = !mTargetReady ||
                                    Tb710fuHoldForAndroid (&mSlotInfo.Boot[TB710FU_SLOT_A]);
 
-    // The build selects the secondary OS. A config or timeout cannot
-    // activate Android, write a boot slot or enter a maintenance action.
+    // A charging timeout can only enter the charger. A missing image or an
+    // unconfirmed slot must never turn a charging timeout into an OS boot.
     mUiState.ActivePage    = 0;
     mUiState.SelectedIndex = 0;
-
     ZeroMem (&BootKeys, sizeof (BootKeys));
     if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &BootKeys))) {
       ForceMenu = ForceMenu || BootKeys.VolumeUp || BootKeys.VolumeDown;
+    } else {
+      ZeroMem (&BootKeys, sizeof (BootKeys));
     }
-
-    // A zero/negative timeout leaves the picker open. Always allow time
-    // for a button press on automatic boots.
+    if ((mBootPath == TbMenuChargeWindow) &&
+        (BootKeys.Power || BootKeys.VolumeUp || BootKeys.VolumeDown)) {
+      mBootPath = TbMenuHold;
+    }
     TimeoutMs = (ForceMenu || (mTargetTimeout <= 0)) ? 0 :
                 (UINT32)MIN (MAX (mTargetTimeout, 3), 3600) * 1000U;
   }
+  if (mBootPath != TbMenuNormal) {
+    TimeoutMs = (mBootPath == TbMenuChargeWindow) ? TB_CHARGE_WINDOW_MS : 0;
+  }
+  PrintEntry (ChargerPon, Intent, UsbMv, TimeoutMs, AblFailure);
 
   ElapsedMs            = 0U;
   BatteryTickMs        = 0U;
@@ -1953,6 +2024,33 @@ UefiMain (
     BOOLEAN  TriggerAction = FALSE;
 
     PollEdges (&Now, &TouchTap, &TapX, &TapY);
+
+    if ((mBootPath != TbMenuNormal) &&
+        (Now.Power || Now.VolumeUp || Now.VolumeDown || mTouchDownLatch || TouchTap)) {
+      // Cancel on touch-down too. A finger held across zero must not lose
+      // the menu before the UI receives its tap on release.
+      if (mBootPath == TbMenuChargeWindow) {
+        mBootPath = TbMenuHold;
+        TimeoutMs = 0;
+        LastSeconds = MAX_UINT32;
+        mUiState.SecondsLeft = LastSeconds;
+        UiRedrawTopBar (&mSurface, &mUiState);
+        SerialPrint ("ENTRY: input canceled charge\r\n");
+      }
+      ElapsedMs = 0;
+      if (Dimmed) {
+        mPanelPower->SetBrightness (mPanelPower, 1400U);
+        Dimmed = FALSE;
+        // The wake key must not confirm an OS, shutdown or maintenance.
+        mLastEdges = Now;
+        SwallowTouch = mTouchDownLatch;
+        continue;
+      }
+    }
+    if (SwallowTouch && TouchTap) {
+      SwallowTouch = FALSE;
+      continue;
+    }
 
     if (!PendingConfirm) {
       UINTN  NavCount = (mUiState.ActivePage == 0) ? 6U : 7U;
@@ -2172,6 +2270,16 @@ UefiMain (
       if (!PendingConfirm) {
         SerialPoll (&SerialActive, &NeedRedraw);
       }
+      if ((mBootPath != TbMenuNormal) &&
+          (SerialActive || ((mBootPath == TbMenuChargeWindow) && (mSerialLineLen != 0)))) {
+        mBootPath = TbMenuHold;
+        ElapsedMs = 0;
+        SerialActive = TRUE;
+        if (Dimmed) {
+          mPanelPower->SetBrightness (mPanelPower, 1400U);
+          Dimmed = FALSE;
+        }
+      }
       if (mSerialRequestedBoot) {
         mSerialRequestedBoot = FALSE;
         (VOID)BootDefaultSystem ();
@@ -2204,15 +2312,61 @@ UefiMain (
     ElapsedMs     += 10U;
     BatteryTickMs += 10U;
 
-    // 自动倒计时到期执行默认动作
+    // The USB host may attach after the initial record. Repeat once, with
+    // the current path, without using CDC presence to infer boot intent.
+    if (!RepeatedEntry && ChargerPon && (BatteryTickMs >= 1500U)) {
+      PrintEntry (ChargerPon, Intent, UsbMv, TimeoutMs, AblFailure);
+      RepeatedEntry = TRUE;
+    }
     if (!PendingConfirm && (TimeoutMs != 0U) && (ElapsedMs >= TimeoutMs)) {
-      DEBUG ((DEBUG_INFO, "Tb710fuMenu: timeout -> %a\n", TB_TARGET_NAME));
       TimeoutMs = 0U;
-      LastSeconds = 0xFFFFFFFFU;
-      (VOID)BootDefaultSystem ();
+      LastSeconds = MAX_UINT32;
+      if (mBootPath == TbMenuChargeWindow) {
+        UINT32  Control;
+        BOOLEAN Busy;
+
+        // Recheck immediately before opening the charger. VBUS can
+        // disappear while the picker is up and a conversion can take time.
+        UsbMv = MenuUsbMv ();
+        // Do not strand a user in a charger that requires a key to exit.
+        Busy = !PollEdges (&Now, &TouchTap, &TapX, &TapY) ||
+               Now.Power || Now.VolumeUp || Now.VolumeDown || mTouchDownLatch || TouchTap ||
+               ((mSerial != NULL) && (mSerial->GetControl != NULL) &&
+                !EFI_ERROR (mSerial->GetControl (mSerial, &Control)) &&
+                ((Control & EFI_SERIAL_INPUT_BUFFER_EMPTY) == 0));
+        if (Busy || !TbVbusPresent (UsbMv)) {
+          mBootPath = TbMenuHold;
+        }
+        PrintEntry (ChargerPon, Intent, UsbMv, 0, AblFailure);
+        if (mBootPath == TbMenuChargeWindow) {
+          mBootPath = TbMenuHold;
+          Status = RunUefiChargerUi ();
+          if (EFI_ERROR (Status)) {
+            return Status;
+          }
+          // Volume keys can return directly from a dark charging screen.
+          if (mPanelPower != NULL) {
+            mPanelPower->SetBrightness (mPanelPower, 1400U);
+          }
+        } else {
+          SerialPrint ("ENTRY: charge canceled at recheck\r\n");
+        }
+        ElapsedMs = 0;
+      } else if (mBootPath == TbMenuNormal) {
+        DEBUG ((DEBUG_INFO, "Tb710fuMenu: timeout -> %a\n", TB_TARGET_NAME));
+        (VOID)BootDefaultSystem ();
+      }
       RefreshHardwareStatus ();
       FullRedraw (LastSeconds);
       ResetInputLatch ();
+    }
+
+    if ((mBootPath == TbMenuHold) && !Dimmed && (mPanelPower != NULL) &&
+        (ElapsedMs >= TB_CHARGE_DIM_MS) && !PendingConfirm) {
+      // Missing telemetry must not cause a boot, a shutdown or a bright
+      // unattended display on a low battery. The next key only wakes it.
+      Dimmed = !EFI_ERROR (mPanelPower->SetBrightness (mPanelPower, 96U));
+      ElapsedMs = 0;
     }
 
     // 仅在倒计时秒数真正变化或每 5 秒刷新电量时局刷顶栏，零多余重绘
