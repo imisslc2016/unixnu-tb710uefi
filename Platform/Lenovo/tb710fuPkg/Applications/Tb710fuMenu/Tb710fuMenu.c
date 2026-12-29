@@ -1919,6 +1919,7 @@ UefiMain (
 {
   EFI_STATUS           Status;
   UINT32               ElapsedMs;
+  UINT64               ChargeStart = 0;
   UINT32               TimeoutMs;
   UINT32               LastSeconds;
   UINT32               BatteryTickMs;
@@ -1968,7 +1969,7 @@ UefiMain (
   if (ChargerPon) {
     ((volatile UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] = 0;
     Intent = MenuAblBootIntent (&AblFailure);
-    if ((Intent == TbBootUnspecified) || (Intent == TbBootKeepCharger)) {
+    if (TbChargeCandidate (Intent)) {
       UsbMv = MenuUsbMv ();
     }
   }
@@ -2019,6 +2020,9 @@ UefiMain (
 
   FullRedraw (LastSeconds);
   ResetInputLatch ();
+  if (mBootPath == TbMenuChargeWindow) {
+    ChargeStart = GetPerformanceCounter ();
+  }
 
   while (TRUE) {
     BOOLEAN  TriggerAction = FALSE;
@@ -2309,7 +2313,13 @@ UefiMain (
     }
 
     gBS->Stall (10000);   // 10 ms
-    ElapsedMs     += 10U;
+    // Count input polling and rendering in the visible five seconds.
+    // The board uses the upward-counting ArmArchTimerLib counter.
+    if ((mBootPath == TbMenuChargeWindow) && (TimeoutMs != 0U)) {
+      ElapsedMs = (UINT32)(GetTimeInNanoSecond (GetPerformanceCounter () - ChargeStart) / 1000000U);
+    } else {
+      ElapsedMs += 10U;
+    }
     BatteryTickMs += 10U;
 
     // The USB host may attach after the initial record. Repeat once, with

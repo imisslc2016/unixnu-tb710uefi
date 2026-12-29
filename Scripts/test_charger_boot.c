@@ -79,7 +79,7 @@ int main(void) {
           TB_MENU_PATH path=TbMenuPath(pon,(TB_BOOT_INTENT)abl,mv);
           assert((path==TbMenuNormal)==(!pon || abl==TbBootNormal));
           assert((path==TbMenuChargeWindow)==
-                 (pon && valid && (abl==TbBootUnspecified || abl==TbBootKeepCharger)));
+                 (pon && valid && (abl==TbBootUnspecified || abl==TbBootKeepCharger || abl==TbBootInvalid)));
           assert(path==TbMenuNormal || path==TbMenuHold || path==TbMenuChargeWindow);
           ++cases;
         }
@@ -97,5 +97,9 @@ int main(void) {
     assert(TbMenuPath(1,TbBootUnspecified,UINT32_MAX)==TbMenuHold);
     assert(TbMenuPath(1,TbBootNormal,5000)==TbMenuNormal);
     assert(TbMenuPath(1,TbBootConflict,5000)==TbMenuHold);
+    assert(TB_CHARGE_WINDOW_MS==5000U);
+    assert(TbMenuPath(1,TbBootInvalid,5000)==TbMenuChargeWindow);
+    assert(TbMenuPath(1,TbBootInvalid,0)==TbMenuHold);
+    assert(TbMenuPath(1,TbBootInvalid,UINT32_MAX)==TbMenuHold);
     printf("PASS boot intent, conflicts, bounded cmdline/bootconfig, %u PON/ABL/VBUS cases\n",cases);
 }

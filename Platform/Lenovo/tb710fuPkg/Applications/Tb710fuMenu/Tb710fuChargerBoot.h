@@ -200,7 +200,7 @@ typedef enum {
   TbMenuChargeWindow   // interactive, then verify VBUS again before charging
 } TB_MENU_PATH;
 
-#define TB_CHARGE_WINDOW_MS  8000U
+#define TB_CHARGE_WINDOW_MS  5000U
 #define TB_CHARGE_DIM_MS    15000U
 
 // Voltage is positive evidence only. Zero, an ADC error or a transient
@@ -210,6 +210,17 @@ BOOLEAN
 TbVbusPresent (IN UINT32 Millivolts)
 {
   return (Millivolts >= 4000U) && (Millivolts <= 22000U);
+}
+
+// A bad ABL handoff cannot authorize OS boot. It also occurs on real
+// cable starts. Require the independent PON hint and two settled voltage
+// checks before entering the charger. Conflicting valid requests pause.
+STATIC
+BOOLEAN
+TbChargeCandidate (IN TB_BOOT_INTENT Intent)
+{
+  return (Intent == TbBootKeepCharger) || (Intent == TbBootUnspecified) ||
+         (Intent == TbBootInvalid);
 }
 
 STATIC
@@ -223,8 +234,7 @@ TbMenuPath (
   if (!ChargerPon || (Intent == TbBootNormal)) {
     return TbMenuNormal;
   }
-  if (((Intent == TbBootKeepCharger) || (Intent == TbBootUnspecified)) &&
-      TbVbusPresent (UsbMv)) {
+  if (TbChargeCandidate (Intent) && TbVbusPresent (UsbMv)) {
     return TbMenuChargeWindow;
   }
   return TbMenuHold;
