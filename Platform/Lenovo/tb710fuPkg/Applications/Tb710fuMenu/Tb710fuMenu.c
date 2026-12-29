@@ -11,6 +11,7 @@
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
+#include <Library/FdtLib.h>
 #include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PcdLib.h>
@@ -1547,10 +1548,43 @@ ChgBaselinePct (
   return (Pct > 100) ? 100U : (UINT32)Pct;
 }
 
+#include "Tb710fuChargerBoot.h"
+
+STATIC
+BOOLEAN
+MenuAblNormalBoot (VOID)
+{
+  VOID        *Dtb = (VOID *)(UINTN)TB_HANDOFF->Dtb;
+  UINT8       *Initrd = (UINT8 *)(UINTN)TB_HANDOFF->InitrdStart;
+  INT32       Chosen;
+  INT32       Length = 0;
+  UINTN       Bytes;
+  CONST CHAR8 *Args;
+  if (!TbAndroidRangesValid (TB_HANDOFF->Dtb, TB_HANDOFF->DtbBytes,
+                             TB_HANDOFF->InitrdStart, TB_HANDOFF->InitrdEnd) ||
+      (CalculateCrc32 (Dtb, (UINTN)TB_HANDOFF->DtbBytes) != TB_HANDOFF->DtbCrc) ||
+      (FdtCheckHeader (Dtb) != 0) || (FdtTotalSize (Dtb) != TB_HANDOFF->DtbBytes)) {
+    return FALSE;
+  }
+  Chosen = FdtPathOffset (Dtb, "/chosen");
+  if (Chosen < 0) {
+    return FALSE;
+  }
+  Bytes = (UINTN)(TB_HANDOFF->InitrdEnd - TB_HANDOFF->InitrdStart);
+  if (CalculateCrc32 (Initrd, Bytes) != TB_HANDOFF->InitrdCrc) {
+    return FALSE;
+  }
+  Args = FdtGetProp (Dtb, Chosen, "bootargs", &Length);
+  if (((Args == NULL) && (Length != -1)) || ((Args != NULL) && (Length <= 0))) {
+    return FALSE;
+  }
+  return MenuExplicitBoot (Args, (Args == NULL) ? 0 : (UINTN)Length,
+                           TbInitrdIntent (Initrd, Bytes));
+}
+
 /** Off-mode charging UI in first-stage UEFI: never boots Linux, never shows
-  the menu until long power key. Short power toggles the backlight; unplugging
-  VBUS for 3 s powers off. Entered only when MenuLauncher's SDAM_5/6 PON
-  cycle-boundary verdict is "charger".
+  the menu until long power or a volume key. Short power toggles the
+  backlight. An explicit ABL boot takes priority over stale PON events.
 **/
 STATIC
 EFI_STATUS
@@ -1619,6 +1653,10 @@ RunUefiChargerUi (
     NowMs += CHG_FRAME_MS;
 
     if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &Keys))) {
+      if (Keys.VolumeUp || Keys.VolumeDown) {
+        ((UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] = 0;
+        return EFI_SUCCESS;
+      }
       Power = Keys.Power;
     }
     Charging = LastCharging;
@@ -1692,8 +1730,8 @@ RunUefiChargerUi (
     }
 
     /* 15s auto screen-off like Linux (full battery also sleeps promptly) */
-    if (ScreenOn && ((NowMs - ScreenOnMs >= CHG_TIMEOUT_MS) ||
-                     (mUiState.BatteryFull && (NowMs > 5000U))))
+    if (ScreenOn && !Power && ((NowMs - ScreenOnMs >= CHG_TIMEOUT_MS) ||
+                     (mUiState.BatteryFull && (NowMs - ScreenOnMs > 5000U))))
     {
       ScreenOn = FALSE;
       /* Blit the black screen BEFORE turning backlight off (no stale icon) */
@@ -1706,8 +1744,7 @@ RunUefiChargerUi (
     }
 
     if (Power && !LastPower) {
-      /* Linux rule: wake on press from off; do not arm long-press exit on
-       * that press so DPMS/backlight delay cannot cause an accidental exit. */
+      // A single continuous hold must also work from the dimmed screen.
       ArmLongPress = ScreenOn;
       if (!ScreenOn) {
         ScreenOn = TRUE;
@@ -1723,15 +1760,12 @@ RunUefiChargerUi (
       }
     }
     if (Power) {
-      if (ArmLongPress && ScreenOn) {
+      if (ScreenOn) {
         PowerHeldMs += CHG_FRAME_MS;
         if (PowerHeldMs >= CHG_LONG_MS) {
           ((UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] = 0;
-          SerialPrint ("CHARGER: long power -> reboot to menu\r\n");
-          MenuPsciColdReset ();
-          while (TRUE) {
-            gBS->Stall (100000);
-          }
+          SerialPrint ("CHARGER: long power -> menu\r\n");
+          return EFI_SUCCESS;
         }
       }
     } else {
@@ -1779,6 +1813,7 @@ UefiMain (
   INT32                TapY;
   EDGES                Now;
   BOOLEAN              PendingConfirm;
+  BOOLEAN              FromCharger = FALSE;
   TB710FU_MENU_ACTION  PendingAction;
   BOOLEAN              YesSelected;
   BOOLEAN              DangerConfirm;
@@ -1806,7 +1841,16 @@ UefiMain (
   gBS->LocateProtocol (&gTb710fuPanelPowerProtocolGuid, NULL, (VOID **)&mPanelPower);
 
   if (((CONST UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] == TB_CHARGER_MODE_MAGIC) {
-    return RunUefiChargerUi ();
+    if (MenuAblNormalBoot ()) {
+      SerialPrint ("PON charger overridden by explicit ABL normal boot\r\n");
+      ((UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] = 0;
+    } else {
+      FromCharger = TRUE;
+      Status = RunUefiChargerUi ();
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+    }
   }
 
   ZeroMem (&mUiState, sizeof (mUiState));
@@ -1816,7 +1860,7 @@ UefiMain (
 
   {
     TB710FU_KEY_STATE  BootKeys;
-    BOOLEAN            ForceMenu = !mTargetReady;
+    BOOLEAN            ForceMenu = FromCharger || !mTargetReady;
 
     // The build selects the secondary OS. A config or timeout cannot
     // activate Android, write a boot slot or enter a maintenance action.

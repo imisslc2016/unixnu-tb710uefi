@@ -32,6 +32,7 @@
   BaseMemoryLib
   DebugLib
   DevicePathLib
+  FdtLib
   IoLib
   MemoryAllocationLib
   PcdLib
