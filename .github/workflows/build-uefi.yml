@@ -36,6 +36,14 @@ jobs:
           path: unixnu-tb710uefi
           persist-credentials: false
 
+      - name: Check boot intent and A/B retry policy
+        working-directory: unixnu-tb710uefi
+        run: |
+          for test in charger_boot boot_status; do
+            cc -std=c11 -Wall -Wextra -Werror "Scripts/test_${test}.c" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
+
       - name: Validate combination
         run: python3 -B unixnu-tb710uefi/Platform/Lenovo/tb710fuPkg/Tools/boot_profile.py
 

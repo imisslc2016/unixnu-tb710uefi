@@ -405,6 +405,7 @@ InspectDisk (
     return EFI_VOLUME_CORRUPTED;
   }
 
+  ZeroMem (Info, sizeof (*Info));
   CountA  = 0;
   CountB  = 0;
   ActiveA = 0;
@@ -416,6 +417,12 @@ InspectDisk (
     }
     if (!IsAbPartition (Entries[Index].PartitionName, &Slot)) {
       continue;
+    }
+    // ABL uses the exact boot entry. Other A/B partitions can have different flags.
+    if (CompareMem (Entries[Index].PartitionName, L"boot_a", sizeof (L"boot_a")) == 0) {
+      Tb710fuObserveBoot (&Info->Boot[TB710FU_SLOT_A], Entries[Index].Attributes);
+    } else if (CompareMem (Entries[Index].PartitionName, L"boot_b", sizeof (L"boot_b")) == 0) {
+      Tb710fuObserveBoot (&Info->Boot[TB710FU_SLOT_B], Entries[Index].Attributes);
     }
     if (Slot == TB710FU_SLOT_A) {
       CountA++;

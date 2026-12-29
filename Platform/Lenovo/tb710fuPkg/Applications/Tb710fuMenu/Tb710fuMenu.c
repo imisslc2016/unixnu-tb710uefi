@@ -323,7 +323,7 @@ RefreshHardwareStatus (
 
   mTargetReady   = Tb710fuTargetReady (mBootVolume, &mTargetTimeout);
   mSlotOk        = !EFI_ERROR (Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL));
-  // ABL and both OS choices use A. Only query GPT for diagnostics.
+  // ABL and both OS choices use A. Query GPT without changing its attributes.
   mAndroidSlotOk = mSlotOk && (mSlotInfo.ActiveSlot == TB710FU_SLOT_A);
   mAndroidSlot = mAndroidSlotOk ? TB710FU_SLOT_A : TB710FU_SLOT_UNKNOWN;
   mAndroidHandoffReady =
@@ -392,20 +392,31 @@ BuildPageCards (
   )
 {
   BOOLEAN  SlotAIsAndroid = mAndroidHandoffReady;
+  CONST TB710FU_BOOT_STATUS  *BootA = &mSlotInfo.Boot[TB710FU_SLOT_A];
+  BOOLEAN  Hold = Tb710fuHoldForAndroid (BootA);
 
   if (mUiState.ActivePage == 0) {
-    UnicodeSPrint (mSubBuf[0], sizeof (mSubBuf[0]), L"%s",
-                   mTargetReady ? L"就绪 · 默认启动" : L"不可用 · 请检查启动项");
+    if (Hold && mTargetReady) {
+      if (BootA->Unbootable) {
+        UnicodeSPrint (mSubBuf[0], sizeof (mSubBuf[0]), L"A 槽不可用 · 请检查");
+      } else {
+        UnicodeSPrint (mSubBuf[0], sizeof (mSubBuf[0]), L"A 未确认 · 试启动计数 %u/7", BootA->Tries);
+      }
+    } else {
+      UnicodeSPrint (mSubBuf[0], sizeof (mSubBuf[0]), L"%s",
+                     mTargetReady ? L"就绪 · 默认启动" : L"不可用 · 请检查启动项");
+    }
     mUiState.Cards[0].Title     = TB_TARGET_LABEL;
     mUiState.Cards[0].Subtitle  = mSubBuf[0];
     mUiState.Cards[0].Icon      = UI_ICON_UNIXNU;
     mUiState.Cards[0].IconColor = UI_COLOR_ACCENT_SOFT;
-    mUiState.Cards[0].Tone      = mTargetReady ? UI_STATUS_READY : UI_STATUS_DIM;
+    mUiState.Cards[0].Tone      = !mTargetReady ? UI_STATUS_DIM : (Hold ? UI_STATUS_WARN : UI_STATUS_READY);
     mUiState.Cards[0].Available = mTargetReady;
 
     // 1: Android
     if (mAndroidHandoffReady) {
-      UnicodeSPrint (mSubBuf[1], sizeof (mSubBuf[1]), L"就绪 · 启动安卓");
+      UnicodeSPrint (mSubBuf[1], sizeof (mSubBuf[1]), L"%s",
+                     (Hold && !BootA->Unbootable) ? L"请先启动安卓确认 A 槽" : L"就绪 · 启动安卓");
     } else {
       UnicodeSPrint (mSubBuf[1], sizeof (mSubBuf[1]), L"不可用 · 检查启动项");
     }
@@ -809,6 +820,28 @@ ShowSystemInfoModal (
   }
   Count++;
 
+  // An already successful slot can retain any counter, including zero.
+  {
+    CHAR16  State[2][32];
+    UINTN   Index;
+    for (Index = 0; Index < 2; Index++) {
+      CONST TB710FU_BOOT_STATUS  *Boot = &mSlotInfo.Boot[Index];
+      if (Boot->Matches != 1) {
+        UnicodeSPrint (State[Index], sizeof (State[Index]), L"未知");
+      } else if (Boot->Unbootable) {
+        UnicodeSPrint (State[Index], sizeof (State[Index]), L"不可启动");
+      } else if (Boot->Successful) {
+        UnicodeSPrint (State[Index], sizeof (State[Index]), L"已确认");
+      } else {
+        UnicodeSPrint (State[Index], sizeof (State[Index]), L"未确认 %u/7", Boot->Tries);
+      }
+    }
+    UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"试启动计数");
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"A %s  ·  B %s", State[0], State[1]);
+    Rows[Count].ValueColor = Tb710fuHoldForAndroid (&mSlotInfo.Boot[TB710FU_SLOT_A]) ? UI_COLOR_WARN : UI_COLOR_TEXT;
+    Count++;
+  }
+
   // 3. Android target
   UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"安卓启动");
   if (mAndroidHandoffReady) {
@@ -960,6 +993,27 @@ SerialPrint (
 
 STATIC
 VOID
+PrintBootStatus (
+  VOID
+  )
+{
+  CHAR8  Line[96];
+  UINTN  Index;
+
+  for (Index = 0; Index < 2; Index++) {
+    CONST TB710FU_BOOT_STATUS  *Boot = &mSlotInfo.Boot[Index];
+    if (Boot->Matches == 1) {
+      AsciiSPrint (Line, sizeof (Line), "boot_%c active=%u successful=%u unbootable=%u retry_raw=%u\r\n",
+                   'a' + Index, Boot->Active, Boot->Successful, Boot->Unbootable, Boot->Tries);
+    } else {
+      AsciiSPrint (Line, sizeof (Line), "boot_%c unknown\r\n", 'a' + Index);
+    }
+    SerialPrint (Line);
+  }
+}
+
+STATIC
+VOID
 DoCdcTest (
   VOID
   )
@@ -994,6 +1048,7 @@ DoCdcTest (
     AsciiSPrint (Buffer, sizeof (Buffer), "slot unavailable\r\n");
   }
   SerialPrint (Buffer);
+  PrintBootStatus ();
 
   if (!mSlotOk && (gRT != NULL)) {
     CHAR8  UfsDiag[64];
@@ -1295,6 +1350,7 @@ SerialDispatch (
       AsciiSPrint (Buf, sizeof (Buf), "slot unavailable\r\n");
     }
     SerialPrint (Buf);
+    PrintBootStatus ();
     ShowSystemInfoModal ();
     return TRUE;
   } else if ((AsciiStrCmp (Command, "reboot") == 0) || (AsciiStrCmp (Command, "reset") == 0)) {
@@ -1860,7 +1916,8 @@ UefiMain (
 
   {
     TB710FU_KEY_STATE  BootKeys;
-    BOOLEAN            ForceMenu = FromCharger || !mTargetReady;
+    BOOLEAN            ForceMenu = FromCharger || !mTargetReady ||
+                                   Tb710fuHoldForAndroid (&mSlotInfo.Boot[TB710FU_SLOT_A]);
 
     // The build selects the secondary OS. A config or timeout cannot
     // activate Android, write a boot slot or enter a maintenance action.

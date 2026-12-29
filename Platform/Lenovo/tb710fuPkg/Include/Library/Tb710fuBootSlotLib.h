@@ -2,8 +2,7 @@
   TB710FU 只读槽位查询 + misc BCB 写入库（单槽 ESP 引导专用）。
 
   职责：
-    1. 在任意 BlockIo 磁盘上定位 GPT（主表 + 备份表），只读枚举带 _a/_b
-       后缀的 A/B 分区及活动槽信息，供系统信息页与串口 diag 显示；
+    1. 校验 LUN4 主 GPT，只读查询活动槽及 boot_a、boot_b 状态；
     2. 提供 misc 分区 BCB 的 boot-fastboot / bootonce-bootloader 命令写入；
     3. 绝不改写 GPT 分区属性、CRC 或 UFS bBootLunEn（单槽模式下已删除切槽）。
 
@@ -16,6 +15,7 @@
 #include <Uefi.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/DiskIo.h>
+#include "Tb710fuBootStatus.h"
 
 #define TB710FU_SLOT_A          0
 #define TB710FU_SLOT_B          1
@@ -26,6 +26,7 @@ typedef struct {
   UINT8     SlotCount;         // 通常为 2
   UINTN     AbPartitionCount;  // 找到的 A/B 分区数
   BOOLEAN   HasGpt;            // 该磁盘是否有可解析 GPT
+  TB710FU_BOOT_STATUS  Boot[2];
 } TB710FU_SLOT_INFO;
 
 /**
@@ -41,7 +42,7 @@ Tb710fuBootSlotWriteBcb (
   IN CONST CHAR8  *RecoveryArgs OPTIONAL
   );
 
-/** Read the active slot from the dedicated LUN4 handle for diagnostics only. */
+/** Read the active slot and boot status from the dedicated LUN4 handle. */
 EFI_STATUS
 EFIAPI
 Tb710fuSlotQuery (
