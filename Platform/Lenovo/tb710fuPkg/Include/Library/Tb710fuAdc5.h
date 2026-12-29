@@ -48,6 +48,8 @@ Adc5ReadChannelAt (
   UINT8       Value;
   UINTN       Index;
   UINTN       Poll;
+  UINTN       Pass;
+  UINT16      Sample;
 
   // 1. 等 handshake ready（PMK8550 SDAM @ 0x9000/0x9100）
   for (Poll = 0; Poll < 150; Poll++) {
@@ -108,37 +110,55 @@ Adc5ReadChannelAt (
     return Status;
   }
 
-  // 4. 触发转换
-  Value  = ADC5_CONV_REQ_BIT;
-  Status = Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_CONV_REQ), Value);
-  if (EFI_ERROR (Status)) {
-    return Status;
-  }
-
-  // 5. 轮询 EOC（最长 500 ms）
-  for (Poll = 0; Poll < 500; Poll++) {
-    Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_STATUS1), &Value);
-    if (Fresh && EFI_ERROR (Status)) {
+  // The first sample after a mux change can still belong to the previous
+  // channel. For a boot decision discard it, prove that EOC has fallen and
+  // issue a separate request on the same channel. The DXE keeps one pass.
+  for (Pass = 0; Pass < (Fresh ? 2U : 1U); Pass++) {
+    Status = Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_CONV_REQ), ADC5_CONV_REQ_BIT);
+    if (EFI_ERROR (Status)) {
       return Status;
     }
-    if (!EFI_ERROR (Status) && ((Value & ADC5_STATUS1_EOC) != 0)) {
+
+    for (Poll = 0; Poll < 500; Poll++) {
+      Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_STATUS1), &Value);
+      if (Fresh && EFI_ERROR (Status)) {
+        return Status;
+      }
+      if (!EFI_ERROR (Status) && ((Value & ADC5_STATUS1_EOC) != 0)) {
+        break;
+      }
+      MicroSecondDelay (1000);
+    }
+    if (Poll == 500) {
+      return EFI_TIMEOUT;
+    }
+    Status = Tb710fuPmicRead16 (SdamSid, (UINT16)(Base + ADC5_DATA0), &Sample);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+    Status = Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_EOC_CLR), ADC5_STATUS1_EOC);
+    if (!Fresh) {
       break;
     }
-    MicroSecondDelay (1000);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+    for (Poll = 0; Poll < 100; Poll++) {
+      Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_STATUS1), &Value);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      if ((Value & ADC5_STATUS1_EOC) == 0) {
+        break;
+      }
+      MicroSecondDelay (100);
+    }
+    if (Poll == 100) {
+      return EFI_TIMEOUT;
+    }
   }
-  if (Poll == 500) {
-    return EFI_TIMEOUT;
-  }
-
-  // 6. 读结果并清状态
-  Status = Tb710fuPmicRead16 (SdamSid, (UINT16)(Base + ADC5_DATA0), Code);
-  if (EFI_ERROR (Status)) {
-    return Status;
-  }
-
-  Value = 0x01;
-  Status = Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_EOC_CLR), Value);
-  return Fresh ? Status : EFI_SUCCESS;
+  *Code = Sample;
+  return EFI_SUCCESS;
 }
 
 STATIC
