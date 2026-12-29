@@ -18,15 +18,19 @@ enum fault {
     LATE_CLEAR, STUCK_CLEAR, SECOND_TRIGGER, SECOND_TIMEOUT, SECOND_READ,
     REQ_BUSY, REQ_IO, EOC_IO, CONFIG_IO, SECOND_CONFIG, CLEAR_CHANNEL, CLEAR_TRIGGER,
     FAULT_BEFORE, FAULT_ON_SECOND, FAULT_ON_CLEAR, LAST_CLEAR,
-    OLD_EOC, OLD_REQ, LATE_CONVERSION, LATE_ACK, LATE_FINAL_EOC
+    OLD_EOC, OLD_REQ, LATE_CONVERSION, LATE_ACK, LATE_FINAL_EOC,
+    RESTORE_BUSY, RESTORE_PENDING, RESTORE_READ, RESTORE_WRITE, RESTORE_STOP,
+    PARTIAL_CONFIG, SECOND_BUSY, CHANGED_RESERVED
 };
 static enum fault fault;
 static unsigned writes, waited;
 static int fallback, strict;
 static UINT16 first, second;
+static UINT8 initial[7], channel=0x11;
 struct adc {
     unsigned configured, triggered, reads, clears, delay, request_reads, fault_clears;
     int low_seen, idle, busy, eoc, error, stage, clear_only;
+    int finished, rechecked, restored;
     UINT8 config[7];
 };
 static struct adc banks[2];
@@ -52,18 +56,21 @@ EFI_STATUS EFIAPI Tb710fuPmicRead8(UINT8 sid,UINT16 addr,UINT8 *value) {
             b->eoc=(f==STALE_EOC || f==OLD_EOC || f==OLD_REQ);
             b->error=(f==FAULT_BEFORE);
         }
-        *value=(f==NOT_READY)?0x81:1;
+        *value=(f==NOT_READY || (b->finished && f==RESTORE_BUSY) ||
+                (f==RESTORE_STOP && b->restored))?0x81:1;
         break;
     case 0xe5:
         assert(strict);
         if (f==REQ_IO) return EFI_DEVICE_ERROR;
         ++b->request_reads;
-        if (f==REQ_BUSY || (f==OLD_REQ && b->request_reads<=3) || b->busy>0) {
+        if (f==REQ_BUSY || (f==OLD_REQ && b->request_reads<=3) || b->busy>0 ||
+            (f==RESTORE_PENDING && b->finished) || (f==SECOND_BUSY && b->triggered==2)) {
             if (b->busy) --b->busy;
             *value=1;
         } else {
             *value=0;
             b->idle=1;
+            if (b->finished) b->rechecked=1;
         }
         break;
     case 0x46:
@@ -79,11 +86,20 @@ EFI_STATUS EFIAPI Tb710fuPmicRead8(UINT8 sid,UINT16 addr,UINT8 *value) {
         if (b->delay && !--b->delay) b->eoc=!b->eoc;
         *value=2 | b->eoc;
         if (!b->eoc) b->low_seen=1;
+        if (!b->eoc && b->reads==2 && b->clears>=2) {
+            b->finished=1;
+            if(f==CHANGED_RESERVED) {
+                b->config[3]^=1;
+                b->config[4]^=8;
+                b->config[6]^=0x80;
+            }
+        }
         break;
     default:
         assert((addr&255)>=0x4f && (addr&255)<=0x55);
         if (f==CONFIG_IO) return EFI_ACCESS_DENIED;
-        *value=0;
+        if(f==RESTORE_READ && b->finished && (addr&255)==0x52) return EFI_DEVICE_ERROR;
+        *value=b->config[(addr&255)-0x4f];
     }
     return EFI_SUCCESS;
 }
@@ -93,6 +109,7 @@ EFI_STATUS EFIAPI Tb710fuPmicWrite16(UINT8 sid,UINT16 addr,UINT16 value) {
     assert(!strict || (b->idle && b->low_seen && !b->eoc && !b->stage && !b->error));
     assert(ix==b->configured && ix<=4);
     if(state(b)==SECOND_CONFIG && b->triggered==1) return EFI_DEVICE_ERROR;
+    if(state(b)==PARTIAL_CONFIG && ix==4) return EFI_DEVICE_ERROR;
     b->config[ix]=value&255;
     b->config[ix+1]=value>>8;
     b->configured+=2;
@@ -105,8 +122,17 @@ EFI_STATUS EFIAPI Tb710fuPmicWrite8(UINT8 sid,UINT16 addr,UINT8 value) {
     ++writes;
     assert(!strict || b->idle);
     switch(addr&255) {
-    case 0x55:
-        assert(b->configured==6);
+    case 0x52: case 0x53: case 0x55:
+        if (b->configured!=6 || (addr&255)!=0x55) {
+            assert(strict && b->idle && (!b->finished || b->rechecked));
+            assert(f!=RESTORE_BUSY && f!=RESTORE_PENDING && f!=SECOND_BUSY);
+            assert(!(f==RESTORE_STOP && b->restored));
+            if(f==RESTORE_WRITE && (addr&255)==0x52) return EFI_ACCESS_DENIED;
+            b->config[(addr&255)-0x4f]=value;
+            b->rechecked=0;
+            ++b->restored;
+            break;
+        }
         b->config[6]=value;
         ++b->configured;
         break;
@@ -145,7 +171,16 @@ EFI_STATUS EFIAPI Tb710fuPmicWrite8(UINT8 sid,UINT16 addr,UINT8 value) {
             break;
         }
         assert(b->configured==7 && b->config[0]==7 && b->config[1]==0x80 &&
-               b->config[2]==1 && b->config[5]==0x11);
+               b->config[2]==1 && b->config[5]==channel);
+        if(strict) {
+            assert(b->config[3]==((initial[3]&0xc3)|0x28));
+            assert(b->config[4]==((initial[4]&0x78)|0x80));
+            assert(b->config[6]==(initial[6]&0xf0));
+        } else {
+            assert(b->config[3]==(initial[3]|((initial[3]&0x30)?0:8)));
+            assert(b->config[4]==(initial[4]|0x80));
+            assert(b->config[6]==(initial[6]&0x0f));
+        }
         assert(b->triggered==b->reads && (!strict || b->low_seen));
         assert(b->triggered<2);
         if (f==SECOND_TRIGGER && b->triggered==1) return EFI_DEVICE_ERROR;
@@ -175,12 +210,19 @@ static EFI_STATUS sample(enum fault wanted,int retry,int fresh,UINT16 a,UINT16 b
     UINT16 code=0xffff;
     fault=wanted;
     memset(banks,0,sizeof banks);
+    memcpy(banks[retry].config,initial,sizeof initial);
     writes=waited=0;
     fallback=retry;
     strict=fresh;
     first=a;
     second=b;
-    EFI_STATUS rc=Adc5ReadChannel(ADC5_USB_SNS_V_16,fresh,&code);
+    EFI_STATUS rc=Adc5ReadChannel(channel,fresh,&code);
+    if(fresh && wanted!=RESTORE_BUSY && wanted!=RESTORE_PENDING && wanted!=SECOND_BUSY &&
+       wanted!=RESTORE_READ && wanted!=RESTORE_WRITE && wanted!=RESTORE_STOP) {
+        assert(banks[0].config[3]==(initial[3]^(wanted==CHANGED_RESERVED?1:0)));
+        assert(banks[0].config[4]==(initial[4]^(wanted==CHANGED_RESERVED?8:0)));
+        assert(banks[0].config[6]==(initial[6]^(wanted==CHANGED_RESERVED?0x80:0)));
+    }
     if(EFI_ERROR(rc)) {
         assert(code==0xffff);
     } else {
@@ -203,7 +245,7 @@ int main(void) {
     assert(!Tb710fuPmicWrite8(0,0x904b,1) && banks[0].eoc);
     assert(!Tb710fuPmicWrite8(0,0x9050,0) && banks[0].eoc);
     assert(!Tb710fuPmicWrite8(0,0x90e5,1) && !banks[0].eoc && !banks[0].triggered);
-    assert(!EFI_ERROR(test(GOOD)) && writes==16);
+    assert(!EFI_ERROR(test(GOOD)) && writes==18 && banks[0].restored==2);
     assert(!EFI_ERROR(test(OLD_EOC)) && waited==100);
     assert(!EFI_ERROR(test(OLD_REQ)) && waited==400);
     assert(test(STALE_EOC)==EFI_NO_RESPONSE && waited==15000 && !banks[0].triggered);
@@ -241,6 +283,35 @@ int main(void) {
     // Both directions of mux contamination, including a stale plausible 15 V.
     assert(!EFI_ERROR(sample(GOOD,0,1,14450,0)));
     assert(!EFI_ERROR(sample(GOOD,0,1,0,4817)));
+    // Sweep all values of each control byte including unrelated bit fields.
+    for(unsigned i=0;i<=255;i++){
+        initial[3]=(UINT8)i;
+        initial[4]=(UINT8)(i^0xa5);
+        initial[6]=(UINT8)(255-i);
+        assert(!EFI_ERROR(test(GOOD)));
+        assert(!EFI_ERROR(sample(GOOD,0,0,4817,0)) && !banks[0].restored);
+    }
+    initial[3]=0x28;initial[4]=0x80;initial[6]=0x00;
+    assert(!EFI_ERROR(test(GOOD)) && writes==16 && !banks[0].restored);
+    initial[3]=0x15;initial[4]=0x4f;initial[6]=0x2c;
+    assert(!EFI_ERROR(test(GOOD)) && writes==19 && banks[0].restored==3);
+    assert(!EFI_ERROR(test(CHANGED_RESERVED)) && banks[0].restored==3);
+    assert(test(PARTIAL_CONFIG)==EFI_DEVICE_ERROR && !banks[0].triggered && banks[0].restored==1);
+    assert(test(RESTORE_BUSY)==EFI_NOT_READY && !banks[0].restored && waited==15000);
+    assert(test(RESTORE_PENDING)==EFI_NOT_READY && !banks[0].restored && waited==15000);
+    assert(test(SECOND_BUSY)==EFI_NOT_READY && !banks[0].restored && waited==65000);
+    assert(test(RESTORE_STOP)==EFI_NOT_READY && banks[0].restored==1);
+    assert(test(RESTORE_READ)==EFI_DEVICE_ERROR && banks[0].restored==2);
+    assert(test(RESTORE_WRITE)==EFI_ACCESS_DENIED && banks[0].restored==2);
+    // Same absolute-calibration setup for reference, VBAT and USB measurements.
+    channel=0x00;assert(!EFI_ERROR(sample(GOOD,0,1,4817,0)));
+    channel=0x01;assert(!EFI_ERROR(sample(GOOD,0,1,0,19267)));
+    assert(AdcCodeToMicrovolts(19267)/1000==1250);
+    channel=0x8f;assert(!EFI_ERROR(sample(GOOD,0,1,19267,20552)));
+    assert(AdcCodeToMicrovolts(20552)*3/1000==4000);
+    channel=0x11;
+    memset(initial,0,sizeof initial);
     puts("PASS ADC5 SDAM0 CH0, clear-only handshake, mux discard, bounded faults and legacy single pass");
+    puts("PASS ADC5 absolute calibration, 256 initial settings, reserved bits, safe restore, USB/REF/VBAT");
     return 0;
 }

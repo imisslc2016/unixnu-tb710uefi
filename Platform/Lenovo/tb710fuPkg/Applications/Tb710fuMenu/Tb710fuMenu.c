@@ -316,6 +316,31 @@ RefreshBatteryState (
   }
 }
 
+// Only the picker may briefly retain a percentage. Never use a cached
+// sample for the charge decision, input power or the unplug timer.
+STATIC
+VOID
+RefreshPickerBattery (VOID)
+{
+  STATIC UINT64 LastSample;
+  BOOLEAN       HadBattery = mUiState.HasBattery;
+  UINT8         Percent = mUiState.BatteryPercent;
+  UINT32        Millivolts = mUiState.BatteryMv;
+
+  RefreshBatteryState ();
+  if (mUiState.HasBattery) {
+    LastSample = GetPerformanceCounter ();
+  } else {
+    mUiState.BatteryPowerMw = 0;
+    if (HadBattery && (mBattery != NULL) &&
+        (GetTimeInNanoSecond (GetPerformanceCounter () - LastSample) < 15000000000ULL)) {
+      mUiState.BatteryPercent = Percent;
+      mUiState.BatteryMv = Millivolts;
+      mUiState.HasBattery = TRUE;
+    }
+  }
+}
+
 STATIC
 VOID
 RefreshHardwareStatus (
@@ -346,7 +371,7 @@ RefreshHardwareStatus (
     UnicodeSPrint (mTouchLabel, sizeof (mTouchLabel), L"未检测到");
   }
 
-  RefreshBatteryState ();
+  RefreshPickerBattery ();
 
   UnicodeSPrint (
     mUiState.TopLeft,
@@ -2415,7 +2440,7 @@ UefiMain (
       }
       if (BatteryTickMs >= 5000U) {
         BatteryTickMs = 0U;
-        RefreshBatteryState ();
+        RefreshPickerBattery ();
         TopDirty = TRUE;
       }
       if (TopDirty) {

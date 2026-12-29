@@ -53,7 +53,8 @@ Adc5PostClear (
 typedef enum {
   Adc5Prepare,       // drain a previous user's channel 0 result, if any
   Adc5Converted,     // our immediate conversion must have completed
-  Adc5Cleared        // PBS must have consumed our acknowledgement
+  Adc5Cleared,       // PBS must have consumed our acknowledgement
+  Adc5MailboxIdle    // no command pending before restoring shared fields
 } ADC5_PHASE;
 
 STATIC
@@ -87,6 +88,9 @@ Adc5WaitFresh (
       Idle = (Value == 0);
     }
     if (Idle) {
+      if (Phase == Adc5MailboxIdle) {
+        return EFI_SUCCESS;
+      }
       Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_STATUS1), &Value);
       if (EFI_ERROR (Status)) {
         return Status;
@@ -151,6 +155,58 @@ Adc5Start (
   return Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_CONV_REQ), ADC5_CONV_REQ_BIT);
 }
 
+// The Android ADC5 Gen3 voltage scale assumes absolute calibration.
+// Index is relative to SID (0x4f). Leave every unrelated bit untouched.
+STATIC CONST struct {
+  UINT8  Index;
+  UINT8  Mask;
+  UINT8  Bits;
+} mAdc5FreshFields[] = {
+  { 3, 0x3C, 0x28 }, // 0x52: absolute calibration, 1360-sample decimation
+  { 4, 0x87, 0x80 }, // 0x53: fast averaging enabled, one sample
+  { 6, 0x0F, 0x00 }  // 0x55: minimum settling time (15 us)
+};
+
+// The installed battery DXE inherits these fields and uses a different
+// scale. Restore only the changed bits without posting another request.
+STATIC
+EFI_STATUS
+Adc5RestoreFields (
+  IN UINT8        SdamSid,
+  IN UINT16       Base,
+  IN CONST UINT8  *Saved
+  )
+{
+  EFI_STATUS  Result = EFI_SUCCESS;
+  EFI_STATUS  Status;
+  UINTN       Field;
+  UINT16      Addr;
+  UINT8       Mask;
+  UINT8       Value;
+  UINT8       Original;
+
+  for (Field = 0; Field < ARRAY_SIZE (mAdc5FreshFields); Field++) {
+    Mask     = mAdc5FreshFields[Field].Mask;
+    Original = Saved[Field] & Mask;
+    if (Original == mAdc5FreshFields[Field].Bits) {
+      continue;
+    }
+    Status = Adc5WaitFresh (SdamSid, Base, Adc5MailboxIdle);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+    Addr = (UINT16)(Base + ADC5_SID_REG + mAdc5FreshFields[Field].Index);
+    Status = Tb710fuPmicRead8 (SdamSid, Addr, &Value);
+    if (!EFI_ERROR (Status) && ((Value & Mask) != Original)) {
+      Status = Tb710fuPmicWrite8 (SdamSid, Addr, (UINT8)((Value & ~Mask) | Original));
+    }
+    if (EFI_ERROR (Status) && !EFI_ERROR (Result)) {
+      Result = Status;
+    }
+  }
+  return Result;
+}
+
 STATIC
 EFI_STATUS
 Adc5ReadChannelAt (
@@ -164,6 +220,8 @@ Adc5ReadChannelAt (
 {
   EFI_STATUS  Status;
   UINT8       Config[ADC5_CONFIG_LEN];
+  UINT8       Saved[ARRAY_SIZE (mAdc5FreshFields)];
+  UINTN       Field;
   UINT8       Value;
   UINTN       Index;
   UINTN       Poll;
@@ -200,23 +258,32 @@ Adc5ReadChannelAt (
   Config[1] = 0x80;                      // CHAN_CONV_REQ
   Config[2] = 0x01;                      // TIME_IMMEDIATE
   Config[5] = Channel;                   // ADC_CH_SEL_CTL
-  if ((Config[3] & 0x30) == 0) {
-    Config[3] |= 0x08;                   // Keep the board's decimation default.
+  if (Fresh) {
+    for (Field = 0; Field < ARRAY_SIZE (mAdc5FreshFields); Field++) {
+      Index = mAdc5FreshFields[Field].Index;
+      Saved[Field] = Config[Index];
+      Config[Index] = (UINT8)((Config[Index] & ~mAdc5FreshFields[Field].Mask) |
+                              mAdc5FreshFields[Field].Bits);
+    }
+  } else {
+    if ((Config[3] & 0x30) == 0) {
+      Config[3] |= 0x08;                   // Keep the board's decimation default.
+    }
+    Config[4] |= 0x80;                     // FAST_AVG enable
+    Config[6] &= 0x0F;
   }
-  Config[4] |= 0x80;                     // FAST_AVG enable
-  Config[6] &= 0x0F;
 
   // Discard the first result after switching the mux. Do not expose either
   // reading until both conversions and both acknowledgements have succeeded.
   for (Pass = 0; Pass < (Fresh ? 2U : 1U); Pass++) {
     Status = Adc5Start (SdamSid, Base, Config);
     if (EFI_ERROR (Status)) {
-      return Status;
+      break;
     }
     if (Fresh) {
       Status = Adc5WaitFresh (SdamSid, Base, Adc5Converted);
       if (EFI_ERROR (Status)) {
-        return Status;
+        break;
       }
     } else {
       for (Poll = 0; Poll < 500; Poll++) {
@@ -227,12 +294,13 @@ Adc5ReadChannelAt (
         MicroSecondDelay (1000);
       }
       if (Poll == 500) {
-        return EFI_TIMEOUT;
+        Status = EFI_TIMEOUT;
+        break;
       }
     }
     Status = Tb710fuPmicRead16 (SdamSid, (UINT16)(Base + ADC5_DATA0), &Sample);
     if (EFI_ERROR (Status)) {
-      return Status;
+      break;
     }
     if (!Fresh) {
       (VOID)Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_EOC_CLR), ADC5_STATUS1_EOC);
@@ -240,18 +308,27 @@ Adc5ReadChannelAt (
     }
     Status = Adc5PostClear (SdamSid, Base, ADC5_EOC_CLR);
     if (EFI_ERROR (Status)) {
-      return Status;
+      break;
     }
     Status = Adc5WaitFresh (SdamSid, Base, Adc5Cleared);
     if (EFI_ERROR (Status)) {
-      return Status;
+      break;
     }
     if ((Channel == ADC5_USB_SNS_V_16) && (Sample > 0x70E4U)) {
-      return EFI_COMPROMISED_DATA;
+      Status = EFI_COMPROMISED_DATA;
+      break;
     }
   }
-  *Code = Sample;
-  return EFI_SUCCESS;
+  if (Fresh) {
+    EFI_STATUS Restore = Adc5RestoreFields (SdamSid, Base, Saved);
+    if (!EFI_ERROR (Status)) {
+      Status = Restore;
+    }
+  }
+  if (!EFI_ERROR (Status)) {
+    *Code = Sample;
+  }
+  return Status;
 }
 
 STATIC

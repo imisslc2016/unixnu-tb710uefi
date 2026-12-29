@@ -30,9 +30,10 @@
 菜单通过 PMK8550 的 SDAM0（SID 0，基址 0x9000）读取 PM8550B（SID 7）的 USB_SNS_V_16 通道 0x11。启动判断不访问热监测用的 SDAM1。每次测量丢弃切换通道后的首笔，使用第二笔。旧版电池 DXE 的单次采样和顶栏缓存不参与启动决定。
 
 1. 等待 HS（0x45）就绪且 CONV_REQ（0xE5）归零。若通道 0 的旧结果仍在，先按第 4 步清除。
-2. 每笔都重新写入 0x4F 至 0x55 的配置，设置 PERPH_CH 为 0x80，选用立即转换，再向 0xE5 写入 1。
+2. 每笔都重新写入 0x4F 至 0x55 的配置，设置 PERPH_CH 为 0x80，选用立即转换，再向 0xE5 写入 1。与 Android 的电压采样一致，指定绝对校准、1360 抽取、单样本和最短稳定时间。USB_SNS_V_16 使用 1/16 分压和 0x70E4 满量程。
 3. 检查 0x46 的故障位和 0x4A 的通道 0 完成位。读回 0x5C 与 0x5D 的小端结果。遇到转换故障，使用 0x4E 应答故障并拒绝本轮数据。
 4. 向 0x4B 写入 1，向 0x50 写入 0，再向 0xE5 写入 1。等待请求被处理并确认通道 0 完成位已清零。
+5. 确认请求通道空闲后恢复 0x52、0x53、0x55 中本次调整的位。保留其余位，不额外触发转换。未能确认空闲时停止恢复并拒绝当前测量。
 
 握手和清除各限时 15 毫秒，转换各限时 50 毫秒，另计 SPMI 访问时间。菜单遇到超时或异常不使用历史电压。时序依据 [Linux ADC5 Gen3 驱动](https://github.com/torvalds/linux/blob/master/drivers/iio/adc/qcom-spmi-adc5-gen3.c) 和 [寄存器定义](https://github.com/torvalds/linux/blob/master/include/linux/iio/adc/qcom-adc5-gen3-common.h)。
 
