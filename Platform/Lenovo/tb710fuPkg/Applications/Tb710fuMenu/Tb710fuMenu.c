@@ -1666,15 +1666,23 @@ MenuAblBootIntent (OUT CONST CHAR8 **Failure)
 
 // The installed battery DXE deliberately caches USB input power for the
 // top bar. Only a fresh USB_SNS_V_16 measurement can arm off-mode charging.
-// This is the same ADC conversion as the DXE, never a charger setting.
+// Request fresh results on the same physical channel as the DXE.
 STATIC
 UINT32
 MenuUsbMv (VOID)
 {
-  UINT16 Raw;
-  if (EFI_ERROR (Tb710fuPmicInitialize ()) ||
-      EFI_ERROR (Adc5ReadChannel (ADC5_USB_SNS_V_16, TRUE, &Raw)) ||
-      (Raw > 0x70E4U)) {
+  EFI_STATUS Status;
+  UINT16     Raw;
+  CHAR8      Line[48];
+
+  Status = Tb710fuPmicInitialize ();
+  if (!EFI_ERROR (Status)) {
+    Status = Adc5ReadChannel (ADC5_USB_SNS_V_16, TRUE, &Raw);
+  }
+  if (EFI_ERROR (Status) || (Raw > 0x70E4U)) {
+    AsciiSPrint (Line, sizeof (Line), "ENTRY: VBUS ADC error=%u\r\n",
+                 (UINT32)(EFI_ERROR (Status) ? Status : EFI_COMPROMISED_DATA));
+    SerialPrint (Line);
     return MAX_UINT32;
   }
   return AdcCodeToMicrovolts (Raw) * 16U / 1000U;
@@ -1920,6 +1928,7 @@ UefiMain (
   EFI_STATUS           Status;
   UINT32               ElapsedMs;
   UINT64               ChargeStart = 0;
+  UINT32               RetryUsbAt = 1500U;
   UINT32               TimeoutMs;
   UINT32               LastSeconds;
   UINT32               BatteryTickMs;
@@ -2322,9 +2331,21 @@ UefiMain (
     }
     BatteryTickMs += 10U;
 
-    // The USB host may attach after the initial record. Repeat once, with
-    // the current path, without using CDC presence to infer boot intent.
-    if (!RepeatedEntry && ChargerPon && (BatteryTickMs >= 1500U)) {
+    // A cold plug can precede the ADC service. Only retry an unavailable
+    // sample, never a measured disconnect, and never restart the countdown.
+    if ((mBootPath == TbMenuChargeWindow) && (UsbMv == MAX_UINT32) &&
+        (ElapsedMs >= RetryUsbAt) && (ElapsedMs < TimeoutMs)) {
+      UsbMv = MenuUsbMv ();
+      RetryUsbAt = ElapsedMs + 2000U;
+      if ((UsbMv != MAX_UINT32) && !TbVbusPresent (UsbMv)) {
+        mBootPath = TbMenuHold;
+        TimeoutMs = 0;
+        ElapsedMs = 0;
+      }
+      PrintEntry (ChargerPon, Intent, UsbMv, TimeoutMs, AblFailure);
+      RepeatedEntry = TRUE;
+    } else if (!RepeatedEntry && ChargerPon &&
+               (((mBootPath == TbMenuChargeWindow) ? ElapsedMs : BatteryTickMs) >= 1500U)) {
       PrintEntry (ChargerPon, Intent, UsbMv, TimeoutMs, AblFailure);
       RepeatedEntry = TRUE;
     }
@@ -2337,7 +2358,10 @@ UefiMain (
 
         // Recheck immediately before opening the charger. VBUS can
         // disappear while the picker is up and a conversion can take time.
-        UsbMv = MenuUsbMv ();
+        // An unresolved first sample must not turn into a single-read start.
+        if (TbVbusPresent (UsbMv)) {
+          UsbMv = MenuUsbMv ();
+        }
         // Do not strand a user in a charger that requires a key to exit.
         Busy = !PollEdges (&Now, &TouchTap, &TapX, &TapY) ||
                Now.Power || Now.VolumeUp || Now.VolumeDown || mTouchDownLatch || TouchTap ||

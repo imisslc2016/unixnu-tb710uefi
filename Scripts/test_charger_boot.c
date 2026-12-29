@@ -79,7 +79,8 @@ int main(void) {
           TB_MENU_PATH path=TbMenuPath(pon,(TB_BOOT_INTENT)abl,mv);
           assert((path==TbMenuNormal)==(!pon || abl==TbBootNormal));
           assert((path==TbMenuChargeWindow)==
-                 (pon && valid && (abl==TbBootUnspecified || abl==TbBootKeepCharger || abl==TbBootInvalid)));
+                 (pon && ((valid && (abl==TbBootUnspecified || abl==TbBootKeepCharger || abl==TbBootInvalid)) ||
+                                    (mv==UINT32_MAX && abl==TbBootKeepCharger))));
           assert(path==TbMenuNormal || path==TbMenuHold || path==TbMenuChargeWindow);
           ++cases;
         }
@@ -94,6 +95,7 @@ int main(void) {
                  sizeof("androidboot.mode=chargerX"),TbBootUnspecified)==TbBootInvalid);
     assert(TbAblIntent(NULL,0,TbBootKeepCharger)==TbBootKeepCharger);
     assert(TbMenuPath(1,TbBootKeepCharger,0)==TbMenuHold);
+    assert(TbMenuPath(1,TbBootKeepCharger,UINT32_MAX)==TbMenuChargeWindow);
     assert(TbMenuPath(1,TbBootUnspecified,UINT32_MAX)==TbMenuHold);
     assert(TbMenuPath(1,TbBootNormal,5000)==TbMenuNormal);
     assert(TbMenuPath(1,TbBootConflict,5000)==TbMenuHold);

@@ -234,7 +234,10 @@ TbMenuPath (
   if (!ChargerPon || (Intent == TbBootNormal)) {
     return TbMenuNormal;
   }
-  if (TbChargeCandidate (Intent) && TbVbusPresent (UsbMv)) {
+  // A verified ABL cable request can open the picker while the ADC is
+  // starting. This never authorizes the charger without two good readings.
+  if (((Intent == TbBootKeepCharger) && (UsbMv == 0xFFFFFFFFU)) ||
+      (TbChargeCandidate (Intent) && TbVbusPresent (UsbMv))) {
     return TbMenuChargeWindow;
   }
   return TbMenuHold;
