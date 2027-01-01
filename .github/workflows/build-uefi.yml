@@ -56,6 +56,24 @@ jobs:
           path: Mu-Silicium
           persist-credentials: false
 
+      - name: Test USB disconnect, ADC5, backlight and one-shot menu return
+        working-directory: unixnu-tb710uefi
+        run: |
+          set -euo pipefail
+          pkg=Platform/Lenovo/tb710fuPkg
+          menu="$pkg/Applications/Tb710fuMenu"
+          inc=../Mu-Silicium/Mu_Basecore/MdePkg/Include
+          for test in charge charge_adc charge_backlight menu_return; do
+            extra=()
+            if [[ "$test" == charge ]]; then
+              extra=("$menu/Tb710fuCharge.c" "$menu/QcomGlink.c" "$menu/QcomSmem.c")
+            fi
+            cc -std=c11 -Wall -Werror -fshort-wchar -DMDEPKG_NDEBUG \
+              -I"$inc" -I"$inc/X64" -I"$pkg/Include" -I"$menu" \
+              "Scripts/test_${test}.c" "${extra[@]}" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
+
       - name: Checkout UniXNU/DarwinBoot (32 MiB 16K-aligned)
         if: inputs.os == 'macos'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1

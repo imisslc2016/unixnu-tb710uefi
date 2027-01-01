@@ -87,6 +87,9 @@ def check(fd, menu, ram, os):
             "expected AArch64 UEFI application")
     require(f"TB710FU ESP {os} {ram} GiB".encode("ascii") in menu, "mismatched OS or RAM in MENU.EFI")
     require(wide("Android") in menu and wide(r"\EFI\TB710FU\ANDROID.IMG") in menu, "Android route")
+    require(all(wide("\\EFI\\TB710FU\\" + path) in menu
+                for path in ("ADSP.MBN", "ADSP_DTB.MBN", r"STATE\MENU.RTN")) and
+            b"PMIC_RTR_ADSP_APPS" in menu, "missing off-mode charging or menu return")
     require((wide("macOS") in menu) == mac and (wide("Linux") in menu) != mac, "wrong menu OS")
     require((wide(r"\EFI\BOOT\BOOTAA64.EFI") in menu) != mac and
             (b"TB710FU: starting macOS via DarwinBoot" in menu) == mac, "wrong OS dispatch")

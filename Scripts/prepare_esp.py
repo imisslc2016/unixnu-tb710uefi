@@ -104,7 +104,35 @@ def linux_files(path):
     return {"EFI/BOOT/BOOTAA64.EFI": data}
 
 
-def prepare(firmware, boot, output, *, unixnu=None, kernel_result=None, grub=None):
+def charger_files(adsp, adsp_dtb):
+    """Stage a matching pair from stock firmware, never a previously armed request."""
+    if adsp is None and adsp_dtb is None:
+        return {}
+    require(adsp and adsp_dtb, "off-mode charging needs both --adsp and --adsp-dtb")
+    files = {}
+    for path, name, machine, limit in ((adsp, "ADSP.MBN", 164, 0x4080000),
+                                       (adsp_dtb, "ADSP_DTB.MBN", 1, 0x80000)):
+        # Reject swapped, truncated and non-ELF inputs before creating a stage.
+        # The menu checks all load ranges and the device authenticates each image.
+        with path.open("rb") as source:
+            image = source.read(limit + 1)
+        require(52 <= len(image) <= limit and image[:6] == b"\x7fELF\x01\x01" and
+                struct.unpack_from("<HH", image, 16) == (2, machine), "unexpected " + name)
+        offset, = struct.unpack_from("<I", image, 28)
+        size, count = struct.unpack_from("<HH", image, 42)
+        require(offset >= 52 and offset % 4 == 0 and size == 32 and count >= 2 and
+                offset + size * count <= len(image), "invalid program headers in " + name)
+        for i in range(count):
+            _, start, _, _, length = struct.unpack_from("<5I", image, offset + size * i)
+            require(not length or start + length <= len(image), "truncated segment in " + name)
+        files["EFI/TB710FU/" + name] = image
+    tag = b"TBMENU00"
+    files["EFI/TB710FU/STATE/MENU.RTN"] = tag + bytes(4096 - 2 * len(tag)) + tag
+    return files
+
+
+def prepare(firmware, boot, output, *, unixnu=None, kernel_result=None, grub=None,
+            adsp=None, adsp_dtb=None):
     require(not output.exists() and not output.is_symlink(), "use a new output directory")
     manifest = json.loads((firmware / "profile.json").read_bytes())
     system = manifest["os"]
@@ -117,6 +145,7 @@ def prepare(firmware, boot, output, *, unixnu=None, kernel_result=None, grub=Non
     header, android = stock_inputs(stock)
     image = boot_image(header, shim, fd)
     files = {"EFI/TB710FU/MENU.EFI": menu, "EFI/TB710FU/ANDROID.IMG": android}
+    files.update(charger_files(adsp, adsp_dtb))
     if system == "macos":
         require(unixnu and kernel_result and not grub, "macOS needs --unixnu and --kernel-result only")
         files.update(macos_files(unixnu, kernel_result))
@@ -152,6 +181,9 @@ if __name__ == "__main__":
     choice.add_argument("--unixnu", type=Path, help="the prepared EFI/UniXNU directory")
     choice.add_argument("--grub", type=Path, help="standalone GRUB BOOTAA64.EFI with its own configuration")
     parser.add_argument("--kernel-result", type=Path, help="prelink build-result.json for macOS")
+    parser.add_argument("--adsp", type=Path, help="stock adsp.mbn for off-mode charging (pair with --adsp-dtb)")
+    parser.add_argument("--adsp-dtb", type=Path, help="matching adsp_dtb.mbn (also stages an idle MENU.RTN)")
     args = parser.parse_args()
     print(json.dumps(prepare(args.firmware, args.stock_boot, args.output, unixnu=args.unixnu,
-                             kernel_result=args.kernel_result, grub=args.grub), indent=2))
+                             kernel_result=args.kernel_result, grub=args.grub,
+                             adsp=args.adsp, adsp_dtb=args.adsp_dtb), indent=2))
