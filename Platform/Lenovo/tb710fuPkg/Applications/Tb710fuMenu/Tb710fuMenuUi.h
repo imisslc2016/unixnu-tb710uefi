@@ -13,6 +13,7 @@
 #ifndef TB710FU_HOST_PREVIEW
 #include <Uefi.h>
 #endif
+#include "Tb710fuCharge.h"
 
 typedef enum {
   UI_ICON_UNIXNU = 0,
@@ -148,11 +149,8 @@ UiRenderFull (
 VOID
 UiRenderCharger (
   IN CONST TB710FU_UI_SURFACE  *Surface,
-  IN UINT32                    Percent,
-  IN BOOLEAN                   Charging,
+  IN CONST TB_CHARGE_VIEW      *View,
   IN BOOLEAN                   ScreenOn,
-  IN UINT32                    PowerMw,
-  IN BOOLEAN                   Pd,
   IN BOOLEAN                   AnimateOnly,
   IN UINT32                    PhaseMs
   );

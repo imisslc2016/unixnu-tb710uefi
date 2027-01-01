@@ -1,92 +1,81 @@
-# 配置驱动的 UEFI 菜单
+# 双系统菜单
 
-UEFI 只负责“读配置、画菜单、执行动作”，菜单项本身来自固件配置，不再硬编码在代码里。
+系统组合由 `TB710FU_OS` 编译参数确定。`MENU.EFI` 先检查固件的系统及 RAM 标识，再从自身所在 ESP 打开文件。键盘、触摸、串口与超时共用所选系统的启动函数。按住任一音量键可取消倒计时。
 
-## 默认不显示
+| 条件 | 菜单行为 |
+| --- | --- |
+| Linux 版 | 默认指向 `\EFI\BOOT\BOOTAA64.EFI`，缺少 GRUB 时不倒计时 |
+| macOS 版 | 通过 `TBMEM.EFI` 启动 `\EFI\UniXNU\unixnu.toml` 的默认 XNU 条目。没有 GRUB 回退 |
+| Android | 两版均使用 `\EFI\TB710FU\ANDROID.IMG` 和 ABL 交接的 DTB、initrd |
+| 所选系统返回或文件不可用 | 保持菜单，允许选择其他可用操作 |
+| 关机充电 | 在菜单里单独显示充电倒计时，不自动启动系统 |
 
-- 没有配置、或配置里 `[boot] timeout = 0`：直接返回 BDS 继续启动，不画菜单。
-- 开机时按住音量上或音量下：强制显示菜单（即使配置为 0）。
-- `timeout > 0`：显示菜单并倒计时。
-- `timeout < 0`：显示菜单并一直等待。
+## macOS 的 unixnu.toml
 
-这样正常开机不会看到菜单；需要维护时按住音量键即可。
+保留本机实际配置。`[boot]` 须有明确的 `default`，例如 `default = "xnu"`。对应 `[[entry]]` 的 `id` 必须匹配，`type = "xnu"`，允许启动，且省略 `confirm` 字段。使用 `path = "Payloads/kernel.macho"` 和 `initrd = "Payloads/scratch-data.img"`。`args` 是本机完整的 ASCII 内核命令行，配置解析器连终止符上限为 1,024 字节。打包工具会拒绝带有 `data-reset` 的配置。请按[本机 Data 布局](ESP_PARTITIONING.md#已有-unixnu-时如何保留-data)核对参数。
 
-## 配置文件
+动态内存交接要求最终参数少于 1,020 字节。打包时自动补齐各一份 `outside-bs=0` 和 `outside-splash-tail=0`。超过预算时只尝试移除 `serial=3` 和 `debug=0x14e`，仍超长则停止打包。可在 `manifest.json` 的 `memory_args` 或更新回执的 `arguments` 核对变化。菜单只在启动 macOS 时运行 [TBMEM.EFI](MACOS_MEMORY.md)，文件缺失时仍可选择 Android。
 
-路径固定为任意已发布 SimpleFileSystem 卷上的：
+`timeout` 为零或负数时保持菜单，正数限制在 3 到 3600 秒。配置解析、默认项或文件检查失败时停止自动启动。`[kits] autoload = false` 适合单一的 TB710FU 引导目录。Linux 版不读取这些设置。
 
-```
-\EFI\UniXNU\unixnu.toml
-```
+## 插电启动
 
-解析器只实现菜单需要的 TOML 子集：
+第一级通过 PON 记录提示关机充电。菜单先检查设备树启动参数和带校验的 Android bootconfig，再决定是否允许倒计时。
 
-```toml
-version = 1
+| 条件 | 操作 |
+| --- | --- |
+| 有效的返回菜单请求 | 等待选择，不自动启动系统或充电 |
+| 普通启动，或 PON 提示插电但 ABL 明确要求正常启动 | 沿用原系统倒计时和 [A 槽试启动保护](BOOT_TARGETS.md#试启动与确认) |
+| PON 提示插电，ABL 未指定、请求充电或交接数据校验失败，当前 USB 输入电压为 4–22 V | 先显示可操作的菜单。5 秒内无人操作且二次测量仍有供电，才进入关机充电 |
+| PON 和 ABL 都明确请求充电，但首次采样未就绪 | 在原有 5 秒内，约 1.5 秒和 3.5 秒时重试。取得有效供电读数后停止重试，倒计时结束再测一次 |
+| PON 提示插电，ABL 明确冲突、重试后仍无法确认供电或倒计时结束时已拔线 | 等待选择，不自动进入充电或启动系统。闲置 15 秒后调低背光，首次按键唤醒 |
 
-[boot]
-timeout = 0
-default = "boot"
+按键、触摸或串口输入均可取消倒计时。每次测量 PM8550B 的 USB_SNS_V_16 时，先丢弃切换通道后的首笔，等转换完成位清零，再读取同一路的第二笔。读数只用于判断是否供电。若到期时供电不明或按键读取失败，菜单暂停。缺少明确启动参数的插线重启和关机插线可能都会显示 5 秒倒计时。
 
-[[entry]]
-id = "boot"
-title = "Boot UniXNU"
-type = "xnu"
+菜单顶栏刷新失败时可保留最近 15 秒内的电量和电压。充电标志及功率不沿用旧值。缓存不参与充电入口和拔线判断。
 
-[[entry]]
-id = "fastbootd"
-title = "Fastbootd (A)"
-type = "action"
-action = "fastbootd"
+实机的插线重启和关机插线都可能返回 `abl=4`。此时只允许在 PON 提示插电且两次确认供电后进入充电界面，不能以此自动启动系统。串口 `fail` 字段只记录校验失败的环节。Android 交接仍执行原有校验。
 
-[[entry]]
-id = "fastboot"
-title = "Bootloader"
-type = "action"
-action = "fastboot"
+## 关机充电页面
 
-[[entry]]
-id = "recovery"
-title = "Recovery (A)"
-type = "action"
-action = "recovery"
+菜单从自身所在 ESP 读取配套的 `EFI/TB710FU/ADSP.MBN` 和 `ADSP_DTB.MBN`。两份镜像通过文件和加载范围检查后才开始准备硬件。缺少文件或在这一步之前取消，会返回菜单。开始准备 ADSP 后，即使只完成部分初始化，退出也要先冷复位，避免直接把这一状态交给操作系统。
 
-[[entry]]
-id = "edl"
-title = "EDL 9008"
-type = "action"
-action = "edl"
-```
+ADSP 负责 Type-C/PD 协商。页面通过 `PMIC_RTR_ADSP_APPS` 上的只读 `BATT_GET` 和 `USB_GET` 请求读取原厂 .470 的电量计和 USB 属性。顶栏的 [ADC5 估算](PMIC_ADC.md)不参与这里的电量和功率计算。
 
-支持的 `type`：`xnu`、`linux`、`efi`（都按“继续当前启动链”处理）、`action`。
-`action` 支持：
+| 显示 | 数据来源与有效期 |
+| --- | --- |
+| 电量 | 电量计百分比四舍五入，最多保留 15 秒，超时显示未知 |
+| 正在充电或已充满 | USB 在线且 5 秒内收到电池状态 1 或 4 |
+| PD | USB 在线且 5 秒内收到适配器类型 6、7 或 8（PD、PD DRP、PD PPS）。仅凭电压高或插线无法判断 |
+| 输入功率 | 相邻的 USB 实时电压和电流相乘，两次读数间隔不超过 500 ms |
+| 标有“电池”的功率 | USB 读数不可用时，确认电池在位且正在充电，再以电池端电压和流入电池的电流估算净功率 |
 
-| action | 行为 |
-|---|---|
-| `boot` / `exit` | 返回 BDS 继续启动 |
-| `android` / `permanent` / `switch` | 永久切到安卓槽并重启（开机后由安卓模块切回） |
-| `fastbootd` | 先写 BCB `boot-fastboot`，成功后再切 A 槽 |
-| `fastboot` / `bootloader` | 只写 BCB `bootonce-bootloader`，不改 GPT |
-| `recovery` | 先写 BCB `boot-recovery` + `recovery\n`，成功后再切 A 槽 |
-| `edl` / `9008` | SCM `TZ_FORCE_DLOAD`；失败时留在菜单，不再假装平台复位可用 |
-| `slot` / `info` | 槽位信息 |
-| `diag` / `cdc` | 串口诊断 |
-| `reset` / `reboot` | 热重启 |
-| `shutdown` / `poweroff` | 关机 |
+功率显示精度为 0.1 W，读数最多保留 2.5 秒。USB 离线时清除功率，两种来源都不可用时显示 `-- W`。电池净功率受设备自身耗电影响，不能用来推算充电器的标称功率。
 
-`enabled = false` 可隐藏某一项。
+## 拔线关机
 
-`[boot] default` 指向某个 `entry.id`，超时后执行该菜单项的动作；找不到时回退到第一项。
-`timeout = 0`：默认隐藏菜单，也不自动执行；`timeout < 0`：显示菜单并一直等待按键。
-强制显示（按住音量键）但配置没写 timeout 时同样一直等待，不使用任何内置兜底秒数。
+[充电状态判断](../Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuCharge.c)要求同时满足以下条件才请求关机。
 
-## 标题与字库
+1. 本次充电会话至少一次确认 USB 在线。随后连续收到至少 3 次有效离线报告，首笔离线至今至少 4 秒。
+2. 相邻离线报告间隔不超过 2.5 秒，最后一笔距今不超过 1 秒。恢复在线、在线查询失败或链路断开后重新计数。
+3. 最近 5 秒内没有仍然有效的“正在充电”状态。若电池状态已过期，仍须满足前两项。
 
-内置中文标题覆盖所有动作；配置里的 `title` 如果是纯 ASCII，会原样显示。
-中文 `title` 需要重新生成字库（`Scripts/gen_chinese_font.py` 只收录源码里出现过的字符），
-所以当前建议配置标题用英文，副标题继续用内置中文说明。
+开机时尚未建立通信、单次离线、超时、功率降到零或电池充满均不足以触发关机。
 
-## 与 UniXNU 的关系
+## 退出充电与返回菜单
 
-字段名与 UniXNU 的 `[[entry]]` 一致，但这里只消费菜单子集；`path`、`args`、`confirm`、
-`[[driver]]` 等由 UniXNU 自己的启动管理器处理。UEFI 不尝试解释或执行它们。
+- 充电中约 15 秒自动熄屏，充满后约 5 秒。短按电源可唤醒。亮屏时按下至少 150 ms 并在 2 秒内松开可熄屏。熄屏时关闭双路背光，通信与拔线检测继续运行。
+- 按任一音量键或长按电源约 2 秒请求返回。固件记录一次返回请求，再冷复位。复位若返回，继续留在充电循环，松键后可重试。
+- [打包工具](../Scripts/prepare_esp.py)在提供两份 ADSP 镜像时预置 `EFI/TB710FU/STATE/MENU.RTN`。此文件固定 4096 字节，首尾各是 8 字节的 `TBMENU00`，中间为 4080 个零字节。固件只更新启动菜单所在卷的现有文件。
+- 请求返回时首尾改为 `TBMENU01`，写入、刷新并重新打开验证。下次启动清回 `TBMENU00` 并暂停本轮倒计时。记录损坏、读取异常或无法清除时也暂停，保留手动选择。修复时可从同一次打包输出恢复空闲文件。
+- 缺少记录时只依靠内存中的请求。若冷复位清空了内存，插线启动可能再次出现 5 秒倒计时，此时按键即可取消。
+
+## 串口
+
+菜单输出 `ENTRY` 记录。`pon` 是充电标志，`once` 是返回菜单请求。`abl` 的 0–4 分别表示未指定、正常、充电、冲突、无效。`valid=1` 表示取到 `usb_mv` 读数，`valid=0` 表示未测量或读取失败。`path` 的 0–2 分别表示正常流程、等待选择、充电倒计时。`timeout_ms` 表示倒计时总长，0 表示无剩余计时。串口连接本身不影响判断。
+
+`CHARGER` 记录中，`gauge=101` 表示电量未知，`pd=1` 表示识别到 PD 类型。`power=0/1/2` 依次代表未知、USB 输入、电池净充电。`tenths=95` 表示 9.5 W。`return armed=1` 表示已回读确认返回请求，下一次启动可用 `ENTRY` 的 `once=1` 核对菜单暂停。
+
+`boot` 执行编译选定的第二系统。macOS 版还接受 `macos`、`xnu`，Linux 版接受 `linux`。`android` 进入安卓交接。`slot` 和 `diag` 为只读诊断。维护命令见[启动目标](BOOT_TARGETS.md)。
+
+旧的固件配置菜单记录见[上游原文](https://github.com/limingerf/unixnu-tb710uefi/blob/76d7a530c90ce948c91e8deb050ccaf1cfb53942/docs/MENU_CONFIG.md)。

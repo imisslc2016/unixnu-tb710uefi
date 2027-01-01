@@ -1072,6 +1072,7 @@ DrawTextCentered (
 // ------------------------- 矢量图标绘制（抗锯齿 SDF） -------------------------
 //
 
+#if !TB710FU_MACOS
 // 抗锯齿实心椭圆（Center=Cx,Cy，半轴 Rx,Ry，Alpha 0..255）
 STATIC
 VOID
@@ -1141,6 +1142,7 @@ DrawTux (
   FillEllipseAA (S, Cx, Cy - 14 * U / 100, 8 * U / 100, 4 * U / 100, 0x00F5B823U, 255U);
 }
 
+#endif
 STATIC
 VOID
 DrawHeroEmblem (
@@ -1187,8 +1189,13 @@ DrawHeroEmblem (
   StrokeCircleArcAA (S, Cx, Cy, (Radius - 2) * 256, 384, FALSE, 0, 0x004F7FB8U, 210U);
   StrokeCircleArcAA (S, Cx, Cy, (Radius - 8) * 256, 160, FALSE, 0, 0x0093C5FDU, 70U);
 
+#if TB710FU_MACOS
+  DrawCapsuleAA (S, Cx - 28, Cy - 30, Cx + 28, Cy + 30, 1280, UI_COLOR_ACCENT_SOFT, 255U);
+  DrawCapsuleAA (S, Cx + 28, Cy - 30, Cx - 28, Cy + 30, 1280, UI_COLOR_TEXT, 255U);
+#else
   // 居中 Linux Tux 企鹅徽标（深色圆盘上用亮身深腹反色）
   DrawTux (S, Cx, Cy + 4, 105, 0x00E6F2FFU, 0x00263142U);
+#endif
 }
 
 STATIC
@@ -1204,8 +1211,13 @@ DrawCardIcon (
 {
   switch (Icon) {
     case UI_ICON_UNIXNU:
+#if TB710FU_MACOS
+      DrawCapsuleAA (S, Cx - 26, Cy - 28, Cx + 26, Cy + 28, 1280, Color, 255U);
+      DrawCapsuleAA (S, Cx + 26, Cy - 28, Cx - 26, Cy + 28, 1280, BlendRgb (Color, UI_COLOR_TEXT, 70U), 255U);
+#else
       // Linux Tux 企鹅（经典黑身白腹 + 橙黄喙脚）
       DrawTux (S, Cx, Cy, 90, 0x001B2430U, 0x00FFFFFFU);
+#endif
       break;
 
     case UI_ICON_ANDROID:
@@ -1521,7 +1533,11 @@ DrawHeroHeaderInternal (
   IN CONST TB710FU_UI_SURFACE  *S
   )
 {
+#if TB710FU_MACOS
+  CONST CHAR16  *Brand = L"UniXNU";
+#else
   CONST CHAR16  *Brand = L"Linux";
+#endif
   CONST CHAR16  *Sub   = L"Lenovo TB710FU · UEFI 多系统引导";
   UINT32        BrandW = MeasureText (Brand, FONT_TITLE);
   UINT32        SubW   = MeasureText (Sub, FONT_SMALL);
@@ -2229,17 +2245,18 @@ STATIC INT32    mChargerStaticBH = 0;
 VOID
 UiRenderCharger (
   IN CONST TB710FU_UI_SURFACE  *Surface,
-  IN UINT32                    Percent,
-  IN BOOLEAN                   Charging,
+  IN CONST TB_CHARGE_VIEW      *View,
   IN BOOLEAN                   ScreenOn,
-  IN UINT32                    PowerMw,
-  IN BOOLEAN                   Pd,
   IN BOOLEAN                   AnimateOnly,
   IN UINT32                    PhaseMs
   )
 {
   INT32   W = (INT32)Surface->Width;
   INT32   H = (INT32)Surface->Height;
+  UINT32  Percent = View->Percent;
+  BOOLEAN Charging = View->Charging;
+  BOOLEAN Pd = View->Pd;
+  CHAR16  Power[24];
   INT32   ScaleS = ((W < H) ? W : H) * 35 / 100;   /* UI_SCALE = 0.35 */
   INT32   Cx = W / 2;
   INT32   Cy = H / 2 - H * 35 / 1000;              /* -0.035*0.35*H */
@@ -2247,13 +2264,14 @@ UiRenderCharger (
   INT32   RingT = ScaleS * 30 / 1000;
   INT32   DigitH = ScaleS * 133 / 1000;
   INT32   WattH = ScaleS * 62 / 1000;
-  INT32   RowY = Cy + DigitH * 62 / 100 + WattH / 2;   /* extra gap below SOC digits */
+  INT32   RowY = Cy - DigitH / 5;
   INT32   Bound = RingR + RingT + 4;
   INT32   X0, Y0, BW, BH;
   CHAR8   Buf[32];
   UINT32  MainColor = CHG_COL_GREEN;
   UINT32  HiColor = CHG_COL_GREEN_HI;
-  UINT32  Pct = (Percent > 100U) ? 100U : Percent;
+  BOOLEAN Known = Percent <= 100U;
+  UINT32  Pct = Known ? Percent : 0U;
 
   X0 = Cx - Bound;
   Y0 = Cy - Bound;
@@ -2318,19 +2336,31 @@ UiRenderCharger (
     FillRectSolid (Surface, Rx, Ry, Rw, Rh, CHG_COL_BG);
     DrawProgressRing (Surface, Cx, Cy, RingR, RingT, Pct, MainColor, HiColor);
 
-    AsciiSPrint (Buf, sizeof (Buf), "%d", (INT32)Pct);
-    ChgAaText (Surface, Buf, Cx, Cy - DigitH / 2, DigitH, CHG_COL_WHITE);
-
-    if (Charging) {
-      /* Bolt shifted right by 1 SDF char width (0.75*WattH); no power text.
-       * Show "PD" right of the bolt only for PD fast charge. */
-      DrawBoltAA (Surface, Cx - 17 * WattH / 8, RowY - WattH / 4, WattH * 3 / 2, MainColor);
-      if (Pd) {
-        /* Shift PD left by half a character width (3*WattH/8) */
-        ChgAaText (Surface, "PD", Cx - WattH / 8, RowY, WattH, CHG_COL_SUBTEXT);
-      }
+    if (Known) {
+      AsciiSPrint (Buf, sizeof (Buf), "%d", (INT32)Pct);
+      ChgAaText (Surface, Buf, Cx, Cy - DigitH * 13 / 10, DigitH, CHG_COL_WHITE);
+    } else {
+      // An unavailable gauge is neither a flat pack nor an estimate from VBAT.
+      DrawTextCentered (Surface, L"--", Cx, Cy - DigitH, CHG_COL_SUBTEXT, FONT_TITLE);
     }
-    (VOID)PowerMw;
+    if (Charging) {
+      DrawBoltAA (Surface, Pd ? Cx - WattH * 5 / 4 : Cx, RowY + WattH / 3, WattH * 3 / 2, MainColor);
+    }
+    if (Pd) {
+      ChgAaText (Surface, "PD", Charging ? Cx + WattH / 2 : Cx, RowY, WattH, CHG_COL_WHITE);
+    }
+    Str16Clear (Power);
+    if (View->PowerSource == TbPowerUnknown) {
+      Str16Append (Power, 24, L"-- W");
+    } else {
+      // Input and net battery power describe different points in the circuit.
+      Str16Append (Power, 24, View->PowerSource == TbPowerUsb ? L"USB " : L"电池 ");
+      Str16AppendU32 (Power, 24, View->PowerTenths / 10U);
+      Str16Append (Power, 24, L".");
+      Str16AppendU32 (Power, 24, View->PowerTenths % 10U);
+      Str16Append (Power, 24, L" W");
+    }
+    DrawTextCentered (Surface, Power, Cx, RowY + WattH * 21 / 10, CHG_COL_SUBTEXT, FONT_BODY);
     BlitRect (Surface, Rx, Ry, Rw, Rh);
   }
 

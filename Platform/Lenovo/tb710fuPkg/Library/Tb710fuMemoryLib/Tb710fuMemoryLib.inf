@@ -1,0 +1,22 @@
+## SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x0001001B
+  BASE_NAME = Tb710fuMemoryLib
+  FILE_GUID = E5D907E6-A5D7-4DC7-A6D2-BE41697EA1CF
+  MODULE_TYPE = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS = Tb710fuMemoryLib
+
+[Sources]
+  MemoryPlan.c
+  MemoryFilter.c
+  MemoryAdt.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  BaseLib
+  FdtLib

@@ -1,0 +1,64 @@
+/** @file
+  Read-only .470 battery and USB telemetry, shared with the charger UI.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+#ifndef TB710FU_CHARGE_H
+#define TB710FU_CHARGE_H
+
+#ifndef TB710FU_HOST_PREVIEW
+#include <Uefi.h>
+#endif
+
+#define TB_CHARGE_UNKNOWN  101U
+
+typedef enum {
+  TbPowerUnknown,
+  TbPowerUsb,
+  TbPowerBattery
+} TB_POWER_SOURCE;
+
+typedef struct {
+  UINT32  Percent;
+  BOOLEAN Charging;
+  BOOLEAN Pd;
+  BOOLEAN Full;
+  BOOLEAN Unplugged;
+  TB_POWER_SOURCE PowerSource;
+  UINT32  PowerTenths;  // tenths of a watt, valid only with a source
+} TB_CHARGE_VIEW;
+
+typedef struct {
+  UINT32  Now;
+  UINT32  Sent;
+  UINT32  Next;
+  UINT32  Field;
+  BOOLEAN Pending;
+  BOOLEAN HaveCapacity;
+  UINT32  Percent;
+  UINT32  CapacityAt;
+  UINT32  Status;
+  UINT32  StatusAt;
+  UINT32  Adapter;
+  UINT32  AdapterAt;
+  BOOLEAN EverOnline;
+  BOOLEAN Online;
+  UINT32  OnlineAt;
+  UINT32  OfflineAt;
+  UINT32  OfflineCount;
+  BOOLEAN Measure;
+  BOOLEAN BatteryPresent;
+  UINT32  Microvolts;
+  UINT32  VoltageAt;
+  TB_POWER_SOURCE PowerSource;
+  UINT32  PowerTenths;
+  UINT32  PowerAt;
+} TB_CHARGE_STATE;
+
+VOID TbGaugeLinkDown (TB_CHARGE_STATE *State);
+BOOLEAN TbGaugeRequest (TB_CHARGE_STATE *State, UINT32 Request[6]);
+VOID TbGaugeReply (TB_CHARGE_STATE *State, CONST UINT8 *Data, UINT32 Length);
+VOID TbGaugeView (CONST TB_CHARGE_STATE *State, UINT32 Now, TB_CHARGE_VIEW *View);
+BOOLEAN TbChargeStart (VOID);
+VOID TbChargePoll (UINT32 Now, TB_CHARGE_VIEW *View);
+
+#endif

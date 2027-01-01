@@ -1,0 +1,78 @@
+Subject: [PATCH] UniXNULib: pass the prelinked ESP entry directly to a private callback
+
+--- a/package/UniXNUPkg/Include/Library/UniXNULib.h
++++ b/package/UniXNUPkg/Include/Library/UniXNULib.h
+@@ -12,6 +12,7 @@
+ #define UNIXNU_LIB_H_
+
+ #include <Uefi.h>
++#include <Protocol/UniXNULoader.h>
+
+ typedef enum {
+   ///
+@@ -60,4 +61,13 @@
+   IN EFI_HANDLE Volume
+   );
+
++/** Run the selected XNU entry using this image's private loader. */
++EFI_STATUS
++EFIAPI
++UniXNUStartXnuWithLoader (
++  IN EFI_HANDLE ImageHandle,
++  IN EFI_HANDLE Volume,
++  IN UNIXNU_LOADER_PROTOCOL *Loader
++  );
++
+ #endif
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -1583,6 +1583,49 @@
+
+ EFI_STATUS
+ EFIAPI
++UniXNUStartXnuWithLoader (
++  IN EFI_HANDLE ImageHandle,
++  IN EFI_HANDLE Volume,
++  IN UNIXNU_LOADER_PROTOCOL *Loader
++  )
++{
++  EFI_STATUS                 Status;
++  UNIXNU_ENTRY               *Entry;
++  UNIXNU_LOADER_BOOT_REQUEST Request;
++  VOID                       *Ramdisk;
++  UINTN                      Bytes;
++
++  if ((ImageHandle == NULL) || (Loader == NULL) || (Loader->Boot == NULL) ||
++      (Loader->Revision != UNIXNU_LOADER_REVISION)) {
++    return EFI_INVALID_PARAMETER;
++  }
++  Status = UniXNUCheckXnu (Volume, NULL);
++  if (EFI_ERROR (Status)) { return Status; }
++  Entry = &mSelected.Entries[mSelected.DefaultIndex];
++
++  // This ESP contains a complete prelinked kernel. The private path has
++  // no driver, slice, variable or FDT installation side effects on return.
++  if ((mSelected.SliceCount != 0) || (mSelected.DriverCount != 0) ||
++      (mSelected.AcpiCount != 0) || (mSelected.PatchCount != 0) ||
++      (mSelected.KextCount != 0) || (Entry->KextCount != 0) ||
++      (Entry->VariableCount != 0) || (Entry->PatchCount != 0) || (Entry->Dtb != NULL)) {
++    return EFI_UNSUPPORTED;
++  }
++  Status = UniXNUReadFile (Volume, Entry->Initrd, &Ramdisk, &Bytes);
++  if (EFI_ERROR (Status)) { return Status; }
++  ZeroMem (&Request, sizeof (Request));
++  Request.Volume      = Volume;
++  Request.KernelPath  = Entry->Path;
++  Request.BootArgs    = Entry->Args;
++  Request.Ramdisk     = Ramdisk;
++  Request.RamdiskSize = Bytes;
++  Status = Loader->Boot (Loader, &Request);
++  FreePool (Ramdisk);
++  return EFI_ERROR (Status) ? Status : EFI_ABORTED;
++}
++
++EFI_STATUS
++EFIAPI
+ UniXNUStartXnu (
+   IN EFI_HANDLE ImageHandle,
+   IN EFI_HANDLE Volume

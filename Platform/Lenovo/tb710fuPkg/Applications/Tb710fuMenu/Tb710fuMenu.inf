@@ -16,9 +16,12 @@
 
 [Sources]
   Tb710fuMenu.c
-  Tb710fuMenuConfig.c
+  Tb710fuTarget.c
   Tb710fuMenuUi.c
+  Tb710fuCharge.c
   Tb710fuAdspPil.c
+  QcomSmem.c
+  QcomGlink.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -32,26 +35,29 @@
   DebugLib
   DevicePathLib
   DxeServicesTableLib
+  FdtLib
   IoLib
   MemoryAllocationLib
   PcdLib
   PrintLib
   Tb710fuBootSlotLib
-  TimerLib
+  Tb710fuI2cLib
   Tb710fuPmicLib
+  TimerLib
   UefiApplicationEntryPoint
   UefiBootServicesTableLib
   UefiLib
   UefiRuntimeServicesTableLib
 
 [Protocols]
+  gEfiLoadedImageProtocolGuid
+  gEfiBlockIoProtocolGuid
   gEfiGraphicsOutputProtocolGuid    ## CONSUMES
   gEfiSerialIoProtocolGuid          ## CONSUMES
   gEfiSimpleFileSystemProtocolGuid  ## CONSUMES
   gTb710fuKeyProtocolGuid           ## CONSUMES
   gTb710fuTouchProtocolGuid         ## CONSUMES
   gTb710fuBatteryProtocolGuid       ## CONSUMES
-  gTb710fuChargerProtocolGuid       ## CONSUMES
   gTb710fuPanelPowerProtocolGuid    ## CONSUMES
   gTb710fuUfsBootLunProtocolGuid    ## CONSUMES
   gQcomScmProtocolGuid              ## CONSUMES
@@ -60,11 +66,10 @@
   gEfiFileInfoGuid
 
 [FixedPcd]
-  gTb710fuPkgTokenSpaceGuid.PcdMenuTimeoutSeconds
-  gTb710fuPkgTokenSpaceGuid.PcdAdc5Sid
   gTb710fuPkgTokenSpaceGuid.PcdAdc5Base
+  gTb710fuPkgTokenSpaceGuid.PcdAdc5Sid
   gTb710fuPkgTokenSpaceGuid.PcdPmicChargerSid
-  gTb710fuPkgTokenSpaceGuid.PcdSpmiArbiterCoreBase
+  gTb710fuPkgTokenSpaceGuid.PcdMenuTimeoutSeconds
   gTb710fuPkgTokenSpaceGuid.PcdUiLanguageChinese
 
 [Depex]
