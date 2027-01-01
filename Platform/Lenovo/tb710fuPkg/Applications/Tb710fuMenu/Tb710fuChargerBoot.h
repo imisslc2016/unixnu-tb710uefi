@@ -197,10 +197,12 @@ TbAblIntent (
 typedef enum {
   TbMenuNormal,        // normal slot and timeout policy
   TbMenuHold,          // interactive only
-  TbMenuChargeWindow   // interactive, then verify VBUS again before the DSP
+  TbMenuChargeWindow   // interactive, then confirm online through the live gauge
 } TB_MENU_PATH;
 
-#define TB_CHARGE_WINDOW_MS  5000U
+#define TB_CHARGE_WINDOW_MS  3000U
+#define TB_CHARGE_PROBE_MS    650U
+#define TB_GAUGE_INIT_MS     5000U
 #define TB_CHARGE_DIM_MS    15000U
 
 // Only an in-range sample is positive evidence of input power.
@@ -212,7 +214,7 @@ TbVbusPresent (IN UINT32 Millivolts)
 }
 
 // A warm reboot with a PC cable can lack a charger PON or explicitly ask
-// for normal boot. Always let a fresh VBUS reading open the 5 s window.
+// for normal boot. Always let a fresh VBUS reading open the 3 s window.
 // A missing sample can only trigger retries, never an automatic OS boot.
 // Return records take priority so a failed DSP stop cannot loop on USB.
 STATIC

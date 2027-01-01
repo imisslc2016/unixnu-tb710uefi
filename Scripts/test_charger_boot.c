@@ -104,7 +104,7 @@ int main(void) {
     assert(TbMenuPath(1,0,TbBootNormal,5000)==TbMenuChargeWindow);
     assert(TbMenuPath(1,1,TbBootNormal,5000)==TbMenuHold);
     assert(TbMenuPath(1,0,TbBootConflict,5000)==TbMenuChargeWindow);
-    assert(TB_CHARGE_WINDOW_MS==5000U);
+    assert(TB_CHARGE_WINDOW_MS==3000U);
     assert(TbMenuPath(1,0,TbBootInvalid,5000)==TbMenuChargeWindow);
     assert(TbMenuPath(1,0,TbBootInvalid,0)==TbMenuHold);
     assert(TbMenuPath(1,0,TbBootInvalid,UINT32_MAX)==TbMenuChargeWindow);

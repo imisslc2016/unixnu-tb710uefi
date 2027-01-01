@@ -1299,6 +1299,81 @@ DoCdcTest (
   ShowToastAndWait (L"诊断结果已发送到串口", UI_COLOR_OK, 1600);
 }
 
+// Keep the inherited framebuffer intact while the menu's one DSP session
+// starts. Log after polling, never add serial traffic to the critical path.
+// Times are the first observations in this loop, not modem timestamps.
+STATIC CHAR8 mGaugeTrace[192];
+
+STATIC
+BOOLEAN
+PreparePickerGauge (VOID)
+{
+  INT32 DspMs = -1;
+  INT32 LinkMs = -1;
+  INT32 SocMs = -1;
+  BOOLEAN Cancel = FALSE;
+  TB_CHARGE_VIEW View;
+  TB_GAUGE_PROGRESS Progress;
+  TB_DSP_STAGE Stage;
+  UINT32 Now;
+  UINT32 LastInput = MAX_UINT32 - 50U;
+
+  (VOID)StartGauge ();
+  for (;;) {
+    Now = GaugeMs ();
+    Stage = TbChargeStage ();
+    if ((Now >= TB_GAUGE_INIT_MS) || (Stage == TbDspUnavailable) ||
+        (Stage == TbDspUnsafe) || (Stage == TbDspStopped)) {
+      break;
+    }
+
+    // Don't call PollEdges here. It is allowed to draw the top bar.
+    if (Now - LastInput >= 50U) {
+      TB710FU_KEY_STATE Keys;
+      TB710FU_TOUCH_STATE Touch;
+      LastInput = Now;
+      if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &Keys))) {
+        mWaitKeyRelease = Keys.Power || Keys.VolumeUp || Keys.VolumeDown;
+        Cancel = Cancel || mWaitKeyRelease;
+      }
+      if ((mTouch != NULL) && !EFI_ERROR (mTouch->Poll (mTouch, &Touch))) {
+        mWaitTouchRelease = Touch.Down;
+        Cancel = Cancel || mWaitTouchRelease;
+      }
+    }
+    TbChargePoll (GaugeMs (), &View);
+    Now = GaugeMs ();
+    Stage = TbChargeStage ();
+    Progress = TbChargeProgress ();
+    if ((DspMs < 0) && (Stage == TbDspRunning)) {
+      DspMs = (INT32)Now;
+    }
+    if ((LinkMs < 0) && Progress.Link) {
+      LinkMs = (INT32)Now;
+    }
+    if (Progress.Capacity && (View.Percent <= 100U)) {
+      SocMs = (INT32)Now;
+      (VOID)ApplyGauge (&View);
+      break;
+    }
+    if ((Stage == TbDspUnavailable) || (Stage == TbDspUnsafe)) {
+      break;
+    }
+    gBS->Stall (10000);
+  }
+
+  // A slow file must not start hardware after a degraded menu is visible.
+  // Once the hardware was touched, keep the real stop/error path intact.
+  if (Stage == TbDspReading) {
+    (VOID)TbChargeStop ();
+  }
+  AsciiSPrint (mGaugeTrace, sizeof (mGaugeTrace),
+               "ADSP: init dsp_ms=%d link_ms=%d soc_ms=%d wait_ms=%u stage=%u cancel=%u\r\n",
+               DspMs, LinkMs, SocMs, Now, (UINT32)Stage, (UINT32)Cancel);
+  SerialPrint (mGaugeTrace);
+  return (SocMs >= 0) && (Now < TB_GAUGE_INIT_MS) && !Cancel;
+}
+
 // All dispatch paths (touch, buttons, serial and timeout) meet here after
 // the selected payload has passed its preflight. Never publish an Android
 // request, run an EFI child or silently choose another OS with a dirty DSP.
@@ -1306,16 +1381,26 @@ STATIC
 BOOLEAN
 PrepareHandoff (TB_RETURN_STATE Choice)
 {
+  TB_DSP_STAGE Before = TbChargeStage ();
+  TB_GAUGE_PROGRESS Progress = TbChargeProgress ();
   CONST CHAR8 *Reason = TbChargeStop ();
   CHAR8 Line[112];
 
+  // Repeat the timing after USB enumeration, even on the earliest selection.
+  if (mGaugeTrace[0] != 0) {
+    SerialPrint (mGaugeTrace);
+  }
+  AsciiSPrint (Line, sizeof (Line), "ADSP: before stop desc=%u link=%u sample=%u\r\n",
+               (UINT32)Progress.Descriptor, (UINT32)Progress.Link, (UINT32)Progress.Capacity);
+  SerialPrint (Line);
   if (Reason == NULL) {
-    SerialPrint ("ADSP: handoff clean\r\n");
+    AsciiSPrint (Line, sizeof (Line), "ADSP: handoff clean stage=%u\r\n", (UINT32)Before);
+    SerialPrint (Line);
     return TRUE;
   }
 
-  AsciiSPrint (Line, sizeof (Line), "ADSP: stop failed=%a retry=%a\r\n",
-               Reason, Choice == TbReturnAndroid ? "android" : TB_TARGET_NAME);
+  AsciiSPrint (Line, sizeof (Line), "ADSP: stop failed=%a retry=%a stage=%u\r\n",
+               Reason, Choice == TbReturnAndroid ? "android" : TB_TARGET_NAME, (UINT32)Before);
   SerialPrint (Line);
   if (TbArmReturn (mBootVolume, Choice)) {
     CHAR16 Message[96];
@@ -1831,8 +1916,8 @@ ChargerScreen (
   }
 }
 
-/** Leave the ADC-only entry window for the charger. Exit back to the
-    interactive picker with the same ADSP session and no boot timeout. */
+/** Reuse the picker's live session. The display timer is page-local, while
+    gauge timestamps remain relative to the original startup. */
 STATIC
 EFI_STATUS
 RunUefiChargerUi (VOID)
@@ -1843,21 +1928,23 @@ RunUefiChargerUi (VOID)
   BOOLEAN StartedOn = FALSE;
   TB710FU_KEY_STATE Keys;
   UINT32 Pressed = 0;
-  UINT32 Lit = 0;
-  UINT32 Now = 0;
+  UINT32 Now = GaugeMs ();
+  UINT32 Lit;
 
-  SerialPrint ("CHARGER: off-mode, volume for menu\r\n");
-  ChargerScreen (TRUE, &View, Now);
   ZeroMem (&Keys, sizeof (Keys));
   if ((mKeys == NULL) || EFI_ERROR (mKeys->Poll (mKeys, &Keys)) ||
       Keys.Power || Keys.VolumeUp || Keys.VolumeDown) {
     SerialPrint ("ENTRY: charger canceled at key check\r\n");
     return EFI_SUCCESS;
   }
-  if (!StartGauge ()) {
-    SerialPrint ("ENTRY: charger images unavailable, returning to picker\r\n");
+  if (!TbChargeProgress ().Capacity) {
+    SerialPrint ("ENTRY: charger session unavailable, returning to picker\r\n");
     return EFI_SUCCESS;
   }
+  TbChargePoll (Now, &View);
+  SerialPrint ("CHARGER: off-mode, volume for menu\r\n");
+  ChargerScreen (TRUE, &View, Now);
+  Lit = GaugeMs ();
 
   while (TRUE) {
     BOOLEAN Power;
@@ -1948,7 +2035,6 @@ UefiMain (
   EFI_STATUS           Status;
   UINT32               ElapsedMs;
   UINT64               ChargeStart = 0;
-  UINT32               RetryUsbAt = 1500U;
   UINT32               TimeoutMs;
   UINT32               LastSeconds;
   UINT32               BatteryTickMs;
@@ -1962,7 +2048,7 @@ UefiMain (
   TB_RETURN_STATE      Retry;
   BOOLEAN              RetryAllowed = FALSE;
   BOOLEAN              RepeatedEntry = FALSE;
-  BOOLEAN              ManualGauge = FALSE;
+  BOOLEAN              ProbingUsb = FALSE;
   BOOLEAN              Dimmed = FALSE;
   BOOLEAN              SwallowTouch = FALSE;
   TB_BOOT_INTENT       Intent = TbBootUnspecified;
@@ -2005,7 +2091,7 @@ UefiMain (
   // cable steal a consumed OS retry or restart its charging countdown.
   if (!MenuRequested) {
     UsbMv = MenuUsbMv ();
-    if ((UsbMv < 4000U) && (!ChargerPon || (Intent == TbBootNormal))) {
+    if ((UsbMv == MAX_UINT32) || ((UsbMv < 4000U) && (!ChargerPon || (Intent == TbBootNormal)))) {
       // Reject a transient low while the PC port is being re-enumerated.
       // A positive result here still needs a fresh confirmation at expiry.
       gBS->Stall (60000);
@@ -2013,6 +2099,11 @@ UefiMain (
     }
   }
   mBootPath = TbMenuPath (ChargerPon, MenuRequested, Intent, UsbMv);
+  // Do not race ADSP for ADC5 later. Unknown power cannot authorize an
+  // automatic decision. A held, ambiguous or retry boot stays interactive.
+  if ((mBootPath == TbMenuChargeWindow) && !TbVbusPresent (UsbMv)) {
+    mBootPath = TbMenuHold;
+  }
   if (EFI_ERROR (Status)) {
     if (ChargerPon || (mBootPath != TbMenuNormal)) {
       return EFI_ABORTED;
@@ -2026,10 +2117,11 @@ UefiMain (
   gBS->LocateProtocol (&gTb710fuPanelPowerProtocolGuid, NULL, (VOID **)&mPanelPower);
 
   ZeroMem (&mUiState, sizeof (mUiState));
-  // Ordinary picker boots also get a live gauge. A cable candidate still
-  // must pass both VBUS checks. Never load ADSP on a one-shot retry boot.
-  if (mBootPath == TbMenuNormal) {
-    (VOID)StartGauge ();
+  mGaugeTrace[0] = 0;
+  // A consumed retry must never revisit the startup that led to the reset.
+  if (!MenuRequested && ((mBootPath == TbMenuNormal) || (mBootPath == TbMenuChargeWindow)) &&
+      !PreparePickerGauge ()) {
+    mBootPath = TbMenuHold;
   }
   mTargetTimeout = (INTN)PcdGet16 (PcdMenuTimeoutSeconds);
   RefreshHardwareStatus ();
@@ -2055,7 +2147,6 @@ UefiMain (
     }
     if ((mBootPath == TbMenuChargeWindow) &&
         (BootKeys.Power || BootKeys.VolumeUp || BootKeys.VolumeDown)) {
-      ManualGauge = TbVbusPresent (UsbMv);
       mBootPath = TbMenuHold;
       mWaitKeyRelease = TRUE;
     }
@@ -2100,7 +2191,13 @@ UefiMain (
   }
   FullRedraw (LastSeconds);
   ResetInputLatch ();
-  if ((mBootPath == TbMenuChargeWindow) || ManualGauge) {
+  if (mGaugeTrace[0] != 0) {
+    CHAR8 Trace[96];
+    AsciiSPrint (Trace, sizeof (Trace), "ADSP: picker visible_ms=%u timeout_ms=%u\r\n",
+                 GaugeMs (), TimeoutMs);
+    SerialPrint (Trace);
+  }
+  if (mBootPath == TbMenuChargeWindow) {
     ChargeStart = GetPerformanceCounter ();
   }
 
@@ -2114,7 +2211,6 @@ UefiMain (
       // Consume the gesture that cancels charging, including a held contact.
       // Its release must not launch the selected OS or a maintenance action.
       if (mBootPath == TbMenuChargeWindow) {
-        ManualGauge = TbVbusPresent (UsbMv);
         mBootPath = TbMenuHold;
         TimeoutMs = 0;
         LastSeconds = MAX_UINT32;
@@ -2400,7 +2496,7 @@ UefiMain (
     }
 
     gBS->Stall (10000);   // 10 ms
-    // Count input polling and rendering in the visible five seconds.
+    // Count only the three seconds AFTER the picker first became usable.
     // The board uses the upward-counting ArmArchTimerLib counter.
     if ((mBootPath == TbMenuChargeWindow) && (TimeoutMs != 0U)) {
       ElapsedMs = (UINT32)(GetTimeInNanoSecond (GetPerformanceCounter () - ChargeStart) / 1000000U);
@@ -2409,56 +2505,39 @@ UefiMain (
     }
     BatteryTickMs += 10U;
 
-    // A physical cancellation keeps the picker interactive. If the user
-    // stays, a second VBUS sample after the original window can enable the
-    // gauge, never the charging UI, unplug shutdown, or an OS countdown.
-    if (ManualGauge && !PendingConfirm && !Now.Power && !Now.VolumeUp &&
-        !Now.VolumeDown && !mTouchDownLatch &&
-        (GetTimeInNanoSecond (GetPerformanceCounter () - ChargeStart) >=
-         (UINT64)TB_CHARGE_WINDOW_MS * 1000000U)) {
-      ManualGauge = FALSE;
-      if ((TbChargeStage () == TbDspIdle) && TbVbusPresent (MenuUsbMv ())) {
-        (VOID)StartGauge ();
-      }
-    }
-
-    // A cold plug can precede the ADC service. Only retry an unavailable
-    // sample, never a measured disconnect, and never restart the countdown.
-    if ((mBootPath == TbMenuChargeWindow) && (UsbMv == MAX_UINT32) &&
-        (ElapsedMs >= RetryUsbAt) && (ElapsedMs < TimeoutMs)) {
-      UsbMv = MenuUsbMv ();
-      RetryUsbAt = ElapsedMs + 2000U;
-      if ((UsbMv != MAX_UINT32) && !TbVbusPresent (UsbMv)) {
-        mBootPath = TbMenuHold;
-        TimeoutMs = 0;
-        ElapsedMs = 0;
-      }
-      PrintEntry (ChargerPon, MenuRequested, Intent, UsbMv, TimeoutMs, AblFailure);
-      RepeatedEntry = TRUE;
-    } else if (!RepeatedEntry && (ChargerPon || TbVbusPresent (UsbMv)) &&
+    if (!RepeatedEntry && (ChargerPon || TbVbusPresent (UsbMv)) &&
                (((mBootPath == TbMenuChargeWindow) ? ElapsedMs : BatteryTickMs) >= 1500U)) {
       PrintEntry (ChargerPon, MenuRequested, Intent, UsbMv, TimeoutMs, AblFailure);
       RepeatedEntry = TRUE;
     }
     if (!PendingConfirm && (TimeoutMs != 0U) && (ElapsedMs >= TimeoutMs)) {
+      BOOLEAN Online = FALSE;
+      if (mBootPath == TbMenuChargeWindow) {
+        TB_USB_PROBE Probe = TbChargeProbeUsb (!ProbingUsb);
+        ProbingUsb = TRUE;
+        // Keep polling buttons, touch, serial and GLINK during a bounded
+        // fresh query. No ADC access or second ADSP boot on this path.
+        if (((Probe == TbUsbRequested) || (Probe == TbUsbWaiting)) &&
+            (ElapsedMs - TimeoutMs < TB_CHARGE_PROBE_MS)) {
+          (VOID)PollPickerGauge ();
+          continue;
+        }
+        Online = (Probe == TbUsbPresent) && (ElapsedMs - TimeoutMs < TB_CHARGE_PROBE_MS);
+        SerialPrint (Online ? "ENTRY: fresh USB online\r\n" : "ENTRY: USB unconfirmed\r\n");
+      }
       TimeoutMs = 0U;
       LastSeconds = MAX_UINT32;
       if (mBootPath == TbMenuChargeWindow) {
         UINT32  Control;
         BOOLEAN Busy;
 
-        // Recheck immediately before committing to the DSP path. VBUS can
-        // disappear while the picker is up and a conversion can take time.
-        // An unresolved first sample must not turn into a single-read start.
-        if (TbVbusPresent (UsbMv)) {
-          UsbMv = MenuUsbMv ();
-        }
+        // Recheck inputs after the reply, including unconsumed serial bytes.
         Busy = !PollEdges (&Now, &TouchTap, &TapX, &TapY) ||
                Now.Power || Now.VolumeUp || Now.VolumeDown || mTouchDownLatch || TouchTap ||
                ((mSerial != NULL) && (mSerial->GetControl != NULL) &&
                 !EFI_ERROR (mSerial->GetControl (mSerial, &Control)) &&
                 ((Control & EFI_SERIAL_INPUT_BUFFER_EMPTY) == 0));
-        if (Busy || !TbVbusPresent (UsbMv)) {
+        if (Busy || !Online || !TbVbusPresent (UsbMv)) {
           mBootPath = TbMenuHold;
         }
         PrintEntry (ChargerPon, MenuRequested, Intent, UsbMv, 0, AblFailure);

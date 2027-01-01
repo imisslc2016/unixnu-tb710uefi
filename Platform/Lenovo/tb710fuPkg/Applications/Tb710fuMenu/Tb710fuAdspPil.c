@@ -231,10 +231,13 @@ TbPilCall (UINT32 Command, UINT32 Params, UINT64 Id, UINT64 Arg, UINT64 Size)
   return FALSE;
 }
 
+// Do not retry a partial PAS start. Keep the failing operation visible
+// through TbChargeStop and the existing one-shot reset message.
 STATIC
-BOOLEAN
+CONST CHAR8 *
 StartImage (TB_DSP_IMAGE *Image)
 {
+  BOOLEAN IsDtb = Image->Id == TB_ADSP_DTB_PAS_ID;
   EFI_PHYSICAL_ADDRESS Metadata = MAX_UINT32;
   EFI_GCD_MEMORY_SPACE_DESCRIPTOR Range;
   UINTN I;
@@ -242,14 +245,20 @@ StartImage (TB_DSP_IMAGE *Image)
   // images have shut down, then restore the original GCD attributes.
   if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData,
                                      EFI_SIZE_TO_PAGES (SIZE_64KB), &Metadata))) {
-    return FALSE;
+    return IsDtb ? "start-dtb-alloc" : "start-adsp-alloc";
   }
-  if (EFI_ERROR (gDS->GetMemorySpaceDescriptor (Metadata, &Range)) ||
-      (Range.Length < SIZE_64KB) || (Metadata < Range.BaseAddress) ||
-      (Metadata - Range.BaseAddress > Range.Length - SIZE_64KB) ||
-      EFI_ERROR (gDS->SetMemorySpaceAttributes (Metadata, SIZE_64KB, EFI_MEMORY_UC))) {
+  if (EFI_ERROR (gDS->GetMemorySpaceDescriptor (Metadata, &Range))) {
     gBS->FreePages (Metadata, EFI_SIZE_TO_PAGES (SIZE_64KB));
-    return FALSE;
+    return IsDtb ? "start-dtb-gcd" : "start-adsp-gcd";
+  }
+  if ((Range.Length < SIZE_64KB) || (Metadata < Range.BaseAddress) ||
+      (Metadata - Range.BaseAddress > Range.Length - SIZE_64KB)) {
+    gBS->FreePages (Metadata, EFI_SIZE_TO_PAGES (SIZE_64KB));
+    return IsDtb ? "start-dtb-range" : "start-adsp-range";
+  }
+  if (EFI_ERROR (gDS->SetMemorySpaceAttributes (Metadata, SIZE_64KB, EFI_MEMORY_UC))) {
+    gBS->FreePages (Metadata, EFI_SIZE_TO_PAGES (SIZE_64KB));
+    return IsDtb ? "start-dtb-attr" : "start-adsp-attr";
   }
   Image->Metadata = Metadata;
   Image->Attributes = Range.Attributes;
@@ -258,9 +267,11 @@ StartImage (TB_DSP_IMAGE *Image)
   CopyMem ((VOID *)(UINTN)(Metadata + Image->Ph[0].p_filesz),
            Image->Data + Image->HashOffset, Image->HashSize);
   MemoryFence ();
-  if (!TbPilCall (TZ_PIL_INIT_ID, TZ_PIL_INIT_ID_PARAM_ID, Image->Id, Metadata, 0) ||
-      !TbPilCall (TZ_PIL_MEM_ID, TZ_PIL_MEM_ID_PARAM_ID, Image->Id, Image->Base, Image->Span)) {
-    return FALSE;
+  if (!TbPilCall (TZ_PIL_INIT_ID, TZ_PIL_INIT_ID_PARAM_ID, Image->Id, Metadata, 0)) {
+    return IsDtb ? "start-dtb-init" : "start-adsp-init";
+  }
+  if (!TbPilCall (TZ_PIL_MEM_ID, TZ_PIL_MEM_ID_PARAM_ID, Image->Id, Image->Base, Image->Span)) {
+    return IsDtb ? "start-dtb-mem" : "start-adsp-mem";
   }
   for (I = 0; I < Image->Count; I++) {
     TB_ELF32_PHDR *P = &Image->Ph[I];
@@ -270,7 +281,10 @@ StartImage (TB_DSP_IMAGE *Image)
     }
   }
   MemoryFence ();
-  return TbPilCall (TZ_PIL_AUTH_RESET_ID, TZ_PIL_AUTH_RESET_ID_PARAM_ID, Image->Id, 0, 0);
+  if (!TbPilCall (TZ_PIL_AUTH_RESET_ID, TZ_PIL_AUTH_RESET_ID_PARAM_ID, Image->Id, 0, 0)) {
+    return IsDtb ? "start-dtb-auth" : "start-adsp-auth";
+  }
+  return NULL;
 }
 
 #define TB_RSC_DRV2_BASE      0x17A20000U
@@ -713,6 +727,30 @@ TbChargeStage (VOID)
   return mStage;
 }
 
+// The remote's READY bits alone do not establish a battery channel.
+TB_GAUGE_PROGRESS
+TbChargeProgress (VOID)
+{
+  TB_GAUGE_PROGRESS P;
+  P.Descriptor = (mDesc != NULL);
+  P.Link = P.Descriptor && (mStage == TbDspRunning) &&
+           (mBatteryChannel != NULL) && mBatteryChannel->up && !mGlink.broken;
+  P.Capacity = P.Link && mGauge.LinkCapacity;
+  return P;
+}
+
+TB_USB_PROBE
+TbChargeProbeUsb (BOOLEAN Begin)
+{
+  if (!TbChargeProgress ().Capacity) {
+    return TbUsbFailed;
+  }
+  if (Begin) {
+    mGauge.Probe = TbUsbRequested;
+  }
+  return mGauge.Probe;
+}
+
 BOOLEAN
 TbChargeStart (VOID)
 {
@@ -749,14 +787,16 @@ AdvanceLoad (UINT32 Now)
       mStopReason = "qmp-on";
     } else if (!PrepareSmp2p ()) {
       mStopReason = "smp2p-init";
-    } else if (!StartImage (&mDtb)) {
-      mStopReason = "start-dtb";
-    } else if (!StartImage (&mAdsp)) {
-      mStopReason = "start-adsp";
     } else {
-      mWaitStart = Now;
-      mLastKick = Now - 200U;
-      mStage = TbDspWaiting;
+      mStopReason = StartImage (&mDtb);
+      if (mStopReason == NULL) {
+        mStopReason = StartImage (&mAdsp);
+      }
+      if (mStopReason == NULL) {
+        mWaitStart = Now;
+        mLastKick = Now - 200U;
+        mStage = TbDspWaiting;
+      }
     }
   }
   DropDspImage (&mDtb);
@@ -980,10 +1020,16 @@ TbChargeStop (VOID)
     DropDspImage (&mDtb);
     DropDspImage (&mAdsp);
   } else if ((mStage == TbDspWaiting) || (mStage == TbDspRunning)) {
+    BOOLEAN Ready = TbChargeProgress ().Capacity;
     // There is a single cooperative poller. Detach before asking for STOP.
     mBatteryChannel = NULL;
     TbGaugeLinkDown (&mGauge);
     mStopReason = StopRunningDsp ();
+    // In a degraded menu, all real stop operations still run. Latch a
+    // missing session even if arming or performing the reset itself fails.
+    if ((mStopReason == NULL) && !Ready) {
+      mStopReason = "gauge-not-ready";
+    }
   }
   mStage = (mStopReason == NULL) ? TbDspStopped : TbDspUnsafe;
   return mStopReason;

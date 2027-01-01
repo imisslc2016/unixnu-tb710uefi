@@ -11,6 +11,22 @@
 
 #define TB_CHARGE_UNKNOWN  101U
 
+// Request a new Online property *after* the visible countdown. Never use
+// the display cache or a response to a request already in flight as proof.
+typedef enum {
+  TbUsbIdle,
+  TbUsbRequested,
+  TbUsbWaiting,
+  TbUsbPresent,
+  TbUsbFailed
+} TB_USB_PROBE;
+
+typedef struct {
+  BOOLEAN Descriptor;
+  BOOLEAN Link;
+  BOOLEAN Capacity;
+} TB_GAUGE_PROGRESS;
+
 typedef enum {
   TbPowerUnknown,
   TbPowerUsb,
@@ -34,6 +50,8 @@ typedef struct {
   UINT32  Field;
   BOOLEAN Pending;
   BOOLEAN HaveCapacity;
+  BOOLEAN LinkCapacity;
+  TB_USB_PROBE Probe;
   UINT32  Percent;
   UINT32  CapacityAt;
   UINT32  Status;
@@ -71,6 +89,8 @@ typedef enum {
 } TB_DSP_STAGE;
 
 TB_DSP_STAGE TbChargeStage (VOID);
+TB_GAUGE_PROGRESS TbChargeProgress (VOID);
+TB_USB_PROBE TbChargeProbeUsb (BOOLEAN Begin);
 BOOLEAN TbChargeStart (VOID);
 CONST CHAR8 *TbChargeStop (VOID);  // NULL on clean handoff, else reset reason
 VOID TbChargePoll (UINT32 Now, TB_CHARGE_VIEW *View);

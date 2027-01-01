@@ -71,8 +71,48 @@ static TB_CHARGE_VIEW tick(UINT32 advance)
     return v;
 }
 
+static void check_live_probe(void)
+{
+    UINT32 q[6], capacity_reply[6]={32778,1,0x30,4,0,0};
+    UINT32 online_reply[6]={32778,1,0x32,0,1,0};
+    for(unsigned mode=0;mode<6;mode++){
+        TB_CHARGE_STATE s={0};
+        assert(TbGaugeRequest(&s,q) && q[2]==0x30 && q[4]==4);
+        s.Pending=TRUE;
+        TbGaugeReply(&s,(const UINT8*)capacity_reply,sizeof capacity_reply);
+        assert(s.LinkCapacity && s.HaveCapacity && s.Percent==0);
+        assert(TbGaugeRequest(&s,q) && q[2]==0x32 && q[4]==0);
+        s.Pending=TRUE;
+        s.Probe=TbUsbRequested;
+        s.Now=25;
+        assert(!TbGaugeRequest(&s,q));
+        online_reply[4]=1;online_reply[5]=0;
+        TbGaugeReply(&s,(const UINT8*)online_reply,sizeof online_reply);
+        assert(s.Online && s.Probe==TbUsbRequested);
+        assert(TbGaugeRequest(&s,q) && q[2]==0x32 && q[4]==0 && s.Probe==TbUsbWaiting);
+        s.Pending=TRUE;s.Sent=s.Now;
+        online_reply[4]=(mode<4)?mode:1;online_reply[5]=mode==4;
+        s.Now+=mode==5?2000:10;
+        TbGaugeReply(&s,(const UINT8*)online_reply,sizeof online_reply);
+        assert(s.Probe==((mode==1||mode==2)?TbUsbPresent:TbUsbFailed));
+        TbGaugeLinkDown(&s);
+        assert(!s.LinkCapacity && s.HaveCapacity && s.Probe==TbUsbFailed && !s.Online);
+    }
+    TB_CHARGE_STATE s={0};
+    assert(TbGaugeRequest(&s,q));
+    s.Pending=TRUE;
+    capacity_reply[4]=10001;
+    TbGaugeReply(&s,(const UINT8*)capacity_reply,sizeof capacity_reply);
+    assert(!s.HaveCapacity && !s.LinkCapacity);
+    s.Now=1;assert(TbGaugeRequest(&s,q) && q[2]==0x32);
+    s.Pending=TRUE;s.Sent=1;s.Now=2001;s.Probe=TbUsbRequested;
+    (void)TbGaugeRequest(&s,q);
+    assert(s.Probe==TbUsbFailed);
+}
+
 int main(void)
 {
+    check_live_probe();
     static UINT32 index[4];
     static UINT8 tx[512], rx[512], apStorage[4][560], dspStorage[4][560];
     QcomGlinkFifo out={&index[1],&index[0],tx,sizeof tx};
