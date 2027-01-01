@@ -1,6 +1,6 @@
 /** @file
-  One-shot return to the picker after a charger DSP reset. Only use the
-  existing record on the ESP that supplied MENU.EFI. Never create a file.
+  A one-shot choice for the cold-reset fallback. Only touch the existing
+  record on the ESP that supplied MENU.EFI. Read old menu-only requests too.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -17,17 +17,46 @@ typedef enum {
   TbReturnError,
   TbReturnAbsent,
   TbReturnIdle,
-  TbReturnPending
+  TbReturnPending,
+  TbReturnAndroid,
+  TbReturnTarget
 } TB_RETURN_STATE;
 
-// A single preallocated 4 KiB file. Matching eight-byte tags enclose
-// 4080 zero bytes. A torn transition must never authorize an OS boot.
+// Old ESP images have two TBMENU00 tags enclosing 4080 zero bytes.
+// New retry tags bind the selected OS to both the menu and the RAM profile.
+// Unknown, mismatched or partially updated records can never start a payload.
+#if TB710FU_MACOS
+#define TB_RETRY_OS  "M"
+#else
+#define TB_RETRY_OS  "L"
+#endif
+#if TB710FU_RAM_GIB == 12
+#define TB_RETRY_PROFILE  TB_RETRY_OS "12"
+#elif TB710FU_RAM_GIB == 8
+#define TB_RETRY_PROFILE  TB_RETRY_OS "08"
+#else
+#error Unsupported RAM profile
+#endif
+
+STATIC
+CONST CHAR8 *
+TbReturnTag (TB_RETURN_STATE State)
+{
+  switch (State) {
+    case TbReturnIdle:    return "TBMENU00";
+    case TbReturnPending: return "TBMENU01";
+    case TbReturnAndroid: return "TBRT" TB_RETRY_PROFILE "A";
+    case TbReturnTarget:  return "TBRT" TB_RETRY_PROFILE TB_RETRY_OS;
+    default:              return NULL;
+  }
+}
+
 STATIC
 TB_RETURN_STATE
 TbMenuRecord (
-  IN EFI_HANDLE Volume,
-  IN BOOLEAN    Update,
-  IN BOOLEAN    Arm
+  IN EFI_HANDLE       Volume,
+  IN TB_RETURN_STATE  From,
+  IN TB_RETURN_STATE  To
   )
 {
   EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
@@ -39,6 +68,7 @@ TbMenuRecord (
   UINTN                          Size;
   UINTN                          Index;
   TB_RETURN_STATE                State;
+  BOOLEAN                        Update = To != TbReturnError;
   union {
     EFI_FILE_INFO Info;
     UINT8         Space[256];
@@ -69,51 +99,82 @@ TbMenuRecord (
   Size = sizeof (Data);
   if ((File->Read (File, &Size, Data) != EFI_SUCCESS) || (Size != sizeof (Data)) ||
       (CompareMem (Data, Data + sizeof (Data) - 8, 8) != 0) ||
-      (CompareMem (Data, "TBMENU0", 7) != 0) || ((Data[7] != '0') && (Data[7] != '1'))) {
+      (Data[0] != 'T')) {
+    goto Done;
+  }
+  for (State = TbReturnIdle; State <= TbReturnTarget; State++) {
+    if (CompareMem (Data, TbReturnTag (State), 8) == 0) {
+      break;
+    }
+  }
+  if (State > TbReturnTarget) {
+    State = TbReturnError;
     goto Done;
   }
   for (Index = 8; Index < sizeof (Data) - 8; Index++) {
     if (Data[Index] != 0) {
+      State = TbReturnError;
       goto Done;
     }
   }
   if (Update) {
-    // Verify again under the writable handle. Only change the opposite state.
-    if ((Data[7] != (Arm ? '0' : '1')) || (File->SetPosition (File, 0) != EFI_SUCCESS)) {
+    // Compare under the writable handle too. Never overwrite a foreign tag.
+    TB_RETURN_STATE Seen = State;
+    State = TbReturnError;
+    if ((Seen != From) || (TbReturnTag (To) == NULL) ||
+        ((From == TbReturnIdle) == (To == TbReturnIdle)) ||
+        (File->SetPosition (File, 0) != EFI_SUCCESS)) {
       goto Done;
     }
-    Data[7] = Data[sizeof (Data) - 1] = Arm ? '1' : '0';
+    CopyMem (Data, TbReturnTag (To), 8);
+    CopyMem (Data + sizeof (Data) - 8, Data, 8);
     if ((File->Write (File, &Size, Data) != EFI_SUCCESS) || (Size != sizeof (Data)) ||
         (File->Flush (File) != EFI_SUCCESS)) {
       goto Done;
     }
+    State = To;
   }
-  State = (Data[7] == '1') ? TbReturnPending : TbReturnIdle;
 Done:
   return (File->Close (File) == EFI_SUCCESS) ? State : TbReturnError;
 }
 
-// Arm returns write confirmation. Consume returns the decision to hold
-// the menu, even if clearing or verifying a pending record fails.
+STATIC
+TB_RETURN_STATE
+TbReadReturn (EFI_HANDLE Volume)
+{
+  return TbMenuRecord (Volume, TbReturnError, TbReturnError);
+}
+
 STATIC
 BOOLEAN
-TbMenuReturn (
-  IN EFI_HANDLE Volume,
-  IN BOOLEAN    Arm
-  )
+TbArmReturn (EFI_HANDLE Volume, TB_RETURN_STATE Choice)
 {
-  TB_RETURN_STATE Expected = Arm ? TbReturnPending : TbReturnIdle;
-  if (!Arm) {
-    TB_RETURN_STATE State = TbMenuRecord (Volume, FALSE, FALSE);
-    if (State != TbReturnPending) {
-      return State == TbReturnError;
-    }
+  if ((Choice < TbReturnPending) || (Choice > TbReturnTarget)) {
+    return FALSE;
   }
-  if ((TbMenuRecord (Volume, TRUE, Arm) != Expected) ||
-      (TbMenuRecord (Volume, FALSE, FALSE) != Expected)) {
-    return !Arm;
+  return (TbMenuRecord (Volume, TbReturnIdle, Choice) == Choice) &&
+         (TbReadReturn (Volume) == Choice);
+}
+
+STATIC
+BOOLEAN
+TbClearReturn (EFI_HANDLE Volume, TB_RETURN_STATE Expected)
+{
+  return (TbMenuRecord (Volume, Expected, TbReturnIdle) == TbReturnIdle) &&
+         (TbReadReturn (Volume) == TbReturnIdle);
+}
+
+// Only return a boot target after flushing and independently reopening
+// the cleared file. A failed consume leaves the picker in manual mode.
+STATIC
+TB_RETURN_STATE
+TbTakeReturn (EFI_HANDLE Volume)
+{
+  TB_RETURN_STATE State = TbReadReturn (Volume);
+  if ((State >= TbReturnPending) && !TbClearReturn (Volume, State)) {
+    return TbReturnError;
   }
-  return TRUE;
+  return State;
 }
 
 #endif

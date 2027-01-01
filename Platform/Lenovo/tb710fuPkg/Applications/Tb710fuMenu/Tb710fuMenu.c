@@ -36,6 +36,7 @@
 #include "Protocol/Tb710fuUfsBootLun.h"
 #include "Tb710fuMenuUi.h"
 #include "Tb710fuTarget.h"
+#include "Tb710fuMenuReturn.h"
 
 typedef enum {
   ACTION_BOOT,
@@ -284,6 +285,65 @@ CleanupGraphics (
   }
 }
 
+// Both pages use the same epoch. Entering or leaving the charger never
+// resets the request timeout, cached SOC age or PD freshness clock.
+STATIC UINT64 mGaugeStart;
+STATIC BOOLEAN mWaitKeyRelease;
+STATIC BOOLEAN mWaitTouchRelease;
+
+STATIC
+UINT32
+GaugeMs (VOID)
+{
+  return (UINT32)(GetTimeInNanoSecond (GetPerformanceCounter () - mGaugeStart) / 1000000U);
+}
+
+STATIC
+BOOLEAN
+StartGauge (VOID)
+{
+  if (TbChargeStage () == TbDspIdle) {
+    mGaugeStart = GetPerformanceCounter ();
+  }
+  return TbChargeStart ();
+}
+
+STATIC
+BOOLEAN
+GaugeSession (VOID)
+{
+  TB_DSP_STAGE Stage = TbChargeStage ();
+  return (Stage == TbDspReading) || (Stage == TbDspWaiting) ||
+         (Stage == TbDspRunning) || (Stage == TbDspUnsafe);
+}
+
+STATIC
+BOOLEAN
+ApplyGauge (CONST TB_CHARGE_VIEW *View)
+{
+  BOOLEAN Valid = View->Percent <= 100;
+  UINT8 Percent = Valid ? (UINT8)View->Percent : 0;
+  BOOLEAN Changed = !mUiState.BatteryGauge || (mUiState.HasBattery != Valid) ||
+                    (mUiState.BatteryPercent != Percent) ||
+                    (mUiState.BatteryCharging != View->Charging) ||
+                    (mUiState.BatteryFull != View->Full) ||
+                    (mUiState.BatteryPd != View->Pd) ||
+                    (mUiState.BatterySource != View->PowerSource) ||
+                    (mUiState.BatteryTenths != View->PowerTenths);
+
+  mUiState.HasBattery = Valid;
+  mUiState.BatteryGauge = TRUE;
+  mUiState.BatteryPercent = Percent;
+  mUiState.BatteryMv = 0;
+  mUiState.BatteryCharging = View->Charging;
+  mUiState.BatteryFull = View->Full;
+  mUiState.BatteryPd = View->Pd;
+  mUiState.BatterySource = View->PowerSource;
+  mUiState.BatteryTenths = View->PowerTenths;
+  // Unplugged is a shutdown policy only while still on the charger page.
+  return Changed;
+}
+
 STATIC
 VOID
 RefreshBatteryState (
@@ -297,7 +357,10 @@ RefreshBatteryState (
   mUiState.BatteryMv       = 0;
   mUiState.BatteryCharging = FALSE;
   mUiState.BatteryFull     = FALSE;
-  mUiState.BatteryPowerMw  = 0;
+  mUiState.BatteryGauge    = FALSE;
+  mUiState.BatteryPd       = FALSE;
+  mUiState.BatterySource   = TbPowerUnknown;
+  mUiState.BatteryTenths   = 0;
 
   if (mBattery != NULL) {
     ZeroMem (&Info, sizeof (Info));
@@ -307,7 +370,6 @@ RefreshBatteryState (
       mUiState.BatteryMv       = Info.VoltageMv;
       mUiState.BatteryCharging = (Info.ChargeState == Tb710fuChargeCharging);
       mUiState.BatteryFull     = (Info.ChargeState == Tb710fuChargeFull);
-      mUiState.BatteryPowerMw  = Info.PowerMw;
     }
   }
 }
@@ -319,12 +381,20 @@ VOID
 RefreshPickerBattery (VOID)
 {
   STATIC UINT64 LastSample;
-  BOOLEAN       HadBattery = mUiState.HasBattery;
+  BOOLEAN       HadBattery = mUiState.HasBattery && !mUiState.BatteryGauge;
   UINT8         Percent = mUiState.BatteryPercent;
   UINT32        Millivolts = mUiState.BatteryMv;
   BOOLEAN       Sampled;
   CHAR8         Trace[88];
 
+  if (GaugeSession ()) {
+    TB_CHARGE_VIEW View;
+    TbChargePoll (GaugeMs (), &View);
+    if (GaugeSession ()) {
+      ApplyGauge (&View);
+      return;
+    }
+  }
   RefreshBatteryState ();
   Sampled = mUiState.HasBattery;
   if (mUiState.HasBattery) {
@@ -340,6 +410,39 @@ RefreshPickerBattery (VOID)
   AsciiSPrint (Trace, sizeof (Trace), "ENTRY: battery fresh=%u shown=%u mv=%u pct=%u\r\n",
                Sampled, mUiState.HasBattery, mUiState.BatteryMv, mUiState.BatteryPercent);
   SerialPrint (Trace);
+}
+
+STATIC
+BOOLEAN
+PollPickerGauge (VOID)
+{
+  TB_CHARGE_VIEW View;
+  if (!GaugeSession ()) {
+    return FALSE;
+  }
+  TbChargePoll (GaugeMs (), &View);
+  if (TbChargeStage () == TbDspUnavailable) {
+    RefreshPickerBattery ();
+    return TRUE;
+  }
+  return ApplyGauge (&View);
+}
+
+STATIC
+VOID
+FormatBatteryRow (TB710FU_UI_INFO_ROW *Row)
+{
+  CHAR16 Text[48];
+  UiFormatBattery (Text, &mUiState);
+  if (mUiState.BatteryGauge) {
+    UnicodeSPrint (Row->Value, sizeof (Row->Value), L"ADSP · %s", Text);
+  } else if (mUiState.HasBattery) {
+    UnicodeSPrint (Row->Value, sizeof (Row->Value), L"ADC · %s · %u mV", Text, mUiState.BatteryMv);
+  } else {
+    UnicodeSPrint (Row->Value, sizeof (Row->Value), L"%s", Text);
+  }
+  Row->ValueColor = !mUiState.HasBattery ? UI_COLOR_WARN :
+                    ((mUiState.BatteryPercent < 15U) ? UI_COLOR_DANGER : UI_COLOR_OK);
 }
 
 STATIC
@@ -636,9 +739,13 @@ PollEdges (
   if (mKeys != NULL) {
     if (!EFI_ERROR (mKeys->Poll (mKeys, &Keys))) {
       KeysReady       = TRUE;
-      Now->Power      = Keys.Power;
-      Now->VolumeUp   = Keys.VolumeUp;
-      Now->VolumeDown = Keys.VolumeDown;
+      if (mWaitKeyRelease) {
+        mWaitKeyRelease = Keys.Power || Keys.VolumeUp || Keys.VolumeDown;
+      } else {
+        Now->Power      = Keys.Power;
+        Now->VolumeUp   = Keys.VolumeUp;
+        Now->VolumeDown = Keys.VolumeDown;
+      }
     }
   }
 
@@ -663,7 +770,10 @@ PollEdges (
         UiRedrawTopBar (&mSurface, &mUiState);
       }
 
-      if (Touch.Down) {
+      if (mWaitTouchRelease) {
+        mWaitTouchRelease = Touch.Down;
+        mTouchDownLatch = FALSE;
+      } else if (Touch.Down) {
         mTouchDownX     = Touch.X;
         mTouchDownY     = Touch.Y;
         mTouchDownLatch = TRUE;
@@ -804,6 +914,7 @@ ShowSystemInfoModal (
 {
   TB710FU_UI_INFO_ROW            Rows[11];
   UINTN                          Count = 0;
+  UINTN                          BatteryRow;
   UINT8                          Other;
   UINT8                          BootLun = 0;
   TB710FU_UFS_BOOT_LUN_PROTOCOL  *BootLunProto;
@@ -888,19 +999,9 @@ ShowSystemInfoModal (
   }
   Count++;
 
-  // 4. 电池与电压
-  UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"电池状态");
-  if (mUiState.HasBattery) {
-    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"%u%% · %u mV%s",
-                   mUiState.BatteryPercent,
-                   mUiState.BatteryMv,
-                   mUiState.BatteryCharging ? L" · 充电中" : (mUiState.BatteryFull ? L" · 已充满" : L""));
-    Rows[Count].ValueColor = (mUiState.BatteryPercent < 15U) ? UI_COLOR_DANGER : UI_COLOR_OK;
-  } else {
-    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"不可用");
-    Rows[Count].ValueColor = UI_COLOR_WARN;
-  }
-  Count++;
+  BatteryRow = Count++;
+  UnicodeSPrint (Rows[BatteryRow].Label, sizeof (Rows[BatteryRow].Label), L"电池状态");
+  FormatBatteryRow (&Rows[BatteryRow]);
 
   // 5. 触控状态
   UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"触控芯片");
@@ -996,6 +1097,10 @@ ShowSystemInfoModal (
       break;
     }
     mLastEdges = Now;
+    if (PollPickerGauge ()) {
+      FormatBatteryRow (&Rows[BatteryRow]);
+      UiRedrawInfoRow (&mSurface, Rows, Count, BatteryRow);
+    }
     gBS->Stall (15000);
   }
   ResetInputLatch ();
@@ -1118,7 +1223,15 @@ DoCdcTest (
     SerialPrint ("panel power protocol not found\r\n");
   }
 
-  if (mBattery != NULL) {
+  if (GaugeSession ()) {
+    (VOID)PollPickerGauge ();
+    AsciiSPrint (Buffer, sizeof (Buffer),
+      "ADSP: stage=%u valid=%u soc=%u charging=%u pd=%u source=%u tenths=%u\r\n",
+      (UINT32)TbChargeStage (), mUiState.HasBattery, mUiState.BatteryPercent,
+      mUiState.BatteryCharging, mUiState.BatteryPd, (UINT32)mUiState.BatterySource,
+      mUiState.BatteryTenths);
+    SerialPrint (Buffer);
+  } else if (mBattery != NULL) {
     ZeroMem (&Battery, sizeof (Battery));
     if (!EFI_ERROR (mBattery->GetInfo (mBattery, &Battery))) {
       AsciiSPrint (
@@ -1186,6 +1299,45 @@ DoCdcTest (
   ShowToastAndWait (L"诊断结果已发送到串口", UI_COLOR_OK, 1600);
 }
 
+// All dispatch paths (touch, buttons, serial and timeout) meet here after
+// the selected payload has passed its preflight. Never publish an Android
+// request, run an EFI child or silently choose another OS with a dirty DSP.
+STATIC
+BOOLEAN
+PrepareHandoff (TB_RETURN_STATE Choice)
+{
+  CONST CHAR8 *Reason = TbChargeStop ();
+  CHAR8 Line[112];
+
+  if (Reason == NULL) {
+    SerialPrint ("ADSP: handoff clean\r\n");
+    return TRUE;
+  }
+
+  AsciiSPrint (Line, sizeof (Line), "ADSP: stop failed=%a retry=%a\r\n",
+               Reason, Choice == TbReturnAndroid ? "android" : TB_TARGET_NAME);
+  SerialPrint (Line);
+  if (TbArmReturn (mBootVolume, Choice)) {
+    CHAR16 Message[96];
+    SerialPrint ("ADSP: one-shot verified, cold reset\r\n");
+    // Make the fallback distinguishable from a crash in the selected OS.
+    UnicodeSPrint (Message, sizeof (Message), L"ADSP %a · 重启进入 %s",
+                   Reason, Choice == TbReturnAndroid ? L"Android" : TB_TARGET_LABEL);
+    ShowToastAndWait (Message, UI_COLOR_WARN, 2200);
+    MenuPsciColdReset ();
+    SerialPrint ("ADSP: reset returned\r\n");
+  } else {
+    SerialPrint ("ADSP: cannot arm one-shot; no reset\r\n");
+  }
+  // The write may have succeeded even if flush/close/readback failed.
+  // Disarm only the requested record, never overwrite a different choice.
+  if (!TbClearReturn (mBootVolume, Choice) && (TbReadReturn (mBootVolume) != TbReturnIdle)) {
+    SerialPrint ("ADSP: could not confirm idle MENU.RTN\r\n");
+  }
+  ShowToastAndWait (L"ADSP · 启动失败", UI_COLOR_DANGER, 2400);
+  return FALSE;
+}
+
 STATIC
 EFI_STATUS
 BootDefaultSystem (VOID)
@@ -1195,7 +1347,13 @@ BootDefaultSystem (VOID)
   CHAR8 Log[128];
 
   SerialPrint ("booting " TB_TARGET_NAME "...\r\n");
-  Status = Tb710fuStartTarget (mBootVolume);
+  if (!Tb710fuTargetReady (mBootVolume, NULL)) {
+    Status = EFI_NOT_FOUND;
+  } else if (!PrepareHandoff (TbReturnTarget)) {
+    return EFI_ABORTED;
+  } else {
+    Status = Tb710fuStartTarget (mBootVolume);
+  }
   AsciiSPrint (Log, sizeof (Log), TB_TARGET_NAME " returned %r; staying in menu\r\n", Status);
   SerialPrint (Log);
   UnicodeSPrint (Message, sizeof (Message), L"%s 启动失败 · %r", TB_TARGET_LABEL, Status);
@@ -1282,6 +1440,10 @@ BootAndroidHandoff (
     return EFI_NOT_FOUND;
   }
 
+  if (!PrepareHandoff (TbReturnAndroid)) {
+    gBS->FreePages (TB_ANDROID_LOAD_ADDR, EFI_SIZE_TO_PAGES (TB_ANDROID_LOAD_MAX));
+    return EFI_ABORTED;
+  }
   {
     CHAR8  Msg[192];
 
@@ -1440,6 +1602,9 @@ SerialPoll (
         if (Drew && (NeedRedraw != NULL)) {
           *NeedRedraw = TRUE;
         }
+        if (mSerialRequestedBoot || mSerialRequestedAndroid) {
+          break;
+        }
       }
     } else if ((Ch == 0x08) || (Ch == 0x7F)) {
       if (mSerialLineLen > 0) {
@@ -1482,12 +1647,9 @@ UpdateSelectionVisual (
 #define TB_CHARGER_MODE_ADDR  0x81CE4500ULL
 #define TB_CHARGER_MODE_MAGIC 0x4745524843415247ULL  /* "CHARGERG" */
 
-#include "Tb710fuCharge.h"
 #include "Tb710fuChargerBacklight.h"
-#include "Tb710fuMenuReturn.h"
 
-// Keep the DDR request for legacy ESPs. The optional return file survives
-// a cold DSP reset that destroys the contents of UEFI_Log.
+// Older menus could leave a request in DDR. It can only hold the picker.
 #define TB_MENU_ONCE  ((volatile UINT64 *)(UINTN)(TB_CHARGER_MODE_ADDR + 8U))
 #define TB_MENU_ONCE_MAGIC  0x54424D454E553031ULL
 
@@ -1669,8 +1831,8 @@ ChargerScreen (
   }
 }
 
-/** Leave a direct path to the picker before starting the temporary ADSP.
-    After DSP initialization, reset before handing over to any OS. */
+/** Leave the ADC-only entry window for the charger. Exit back to the
+    interactive picker with the same ADSP session and no boot timeout. */
 STATIC
 EFI_STATUS
 RunUefiChargerUi (VOID)
@@ -1679,8 +1841,6 @@ RunUefiChargerUi (VOID)
   BOOLEAN ScreenOn = TRUE;
   BOOLEAN LastPower = FALSE;
   BOOLEAN StartedOn = FALSE;
-  BOOLEAN ResetFailed = FALSE;
-  UINT64 Start;
   TB710FU_KEY_STATE Keys;
   UINT32 Pressed = 0;
   UINT32 Lit = 0;
@@ -1694,24 +1854,21 @@ RunUefiChargerUi (VOID)
     SerialPrint ("ENTRY: charger canceled at key check\r\n");
     return EFI_SUCCESS;
   }
-  if (!TbChargeStart ()) {
+  if (!StartGauge ()) {
     SerialPrint ("ENTRY: charger images unavailable, returning to picker\r\n");
     return EFI_SUCCESS;
   }
 
-  Start = GetPerformanceCounter ();
-  // Once hardware preparation has started, even a partial load requires
-  // a reset. There is deliberately no return to the OS picker below.
   while (TRUE) {
     BOOLEAN Power;
     BOOLEAN Volume;
-    gBS->Stall (50000);
-    Now = (UINT32)(GetTimeInNanoSecond (GetPerformanceCounter () - Start) / 1000000U);
+    gBS->Stall (TbChargeStage () == TbDspReading ? 10000 : 50000);
+    Now = GaugeMs ();
     ZeroMem (&Keys, sizeof (Keys));
     if ((mKeys == NULL) || EFI_ERROR (mKeys->Poll (mKeys, &Keys))) {
+      // A failed poll is neither a release nor evidence of a long hold.
       ZeroMem (&Keys, sizeof (Keys));
-    } else if (!Keys.Power && !Keys.VolumeUp && !Keys.VolumeDown) {
-      ResetFailed = FALSE;
+      LastPower = FALSE;
     }
     Power = Keys.Power;
     Volume = Keys.VolumeUp || Keys.VolumeDown;
@@ -1724,27 +1881,12 @@ RunUefiChargerUi (VOID)
         ChargerScreen (TRUE, &View, Now);
       }
     }
-    if (!ResetFailed && (Volume || (Power && (Now - Pressed >= 2000)))) {
-      ChargerScreen (TRUE, &View, Now);
-      ScreenOn = TRUE;
-      Lit = Now;
-      ((UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] = 0;
-      TB_MENU_ONCE[1] = ~TB_MENU_ONCE_MAGIC;
-      TB_MENU_ONCE[0] = TB_MENU_ONCE_MAGIC;
-      MemoryFence ();
-      if (TbMenuReturn (mBootVolume, TRUE)) {
-        SerialPrint ("CHARGER: return armed=1\r\n");
-      } else {
-        SerialPrint ("CHARGER: return armed=0\r\n");
+    if (Volume || (Power && (Now - Pressed >= 2000))) {
+      if (!ScreenOn) {
+        ChargerScreen (TRUE, &View, Now);
       }
-      SerialPrint ("CHARGER: reset DSP before picker\r\n");
-      MenuPsciColdReset ();
-      // Never start a kernel with a partially initialized DSP.
-      ConsumeMenuRequest ();
-      TbMenuReturn (mBootVolume, FALSE);
-      ResetFailed = TRUE;
-      StartedOn = FALSE;
-      continue;
+      SerialPrint ("CHARGER: live return to picker\r\n");
+      return EFI_SUCCESS;
     }
     if (!Power && LastPower && StartedOn && (Now - Pressed >= 150)) {
       ScreenOn = FALSE;
@@ -1754,6 +1896,13 @@ RunUefiChargerUi (VOID)
     {
       TB_CHARGE_VIEW Next;
       TbChargePoll (Now, &Next);
+      if ((TbChargeStage () == TbDspUnavailable) || (TbChargeStage () == TbDspUnsafe)) {
+        if (!ScreenOn) {
+          ChargerScreen (TRUE, &Next, Now);
+        }
+        SerialPrint ("CHARGER: ADSP unavailable, manual picker\r\n");
+        return EFI_SUCCESS;
+      }
       if ((Next.Percent != View.Percent) || (Next.Charging != View.Charging) || (Next.Pd != View.Pd)) {
         CHAR8 Line[80];
         AsciiSPrint (Line, sizeof (Line), "CHARGER: gauge=%u charging=%u pd=%u\r\n",
@@ -1810,7 +1959,10 @@ UefiMain (
   BOOLEAN              PendingConfirm;
   BOOLEAN              ChargerPon;
   BOOLEAN              MenuRequested;
+  TB_RETURN_STATE      Retry;
+  BOOLEAN              RetryAllowed = FALSE;
   BOOLEAN              RepeatedEntry = FALSE;
+  BOOLEAN              ManualGauge = FALSE;
   BOOLEAN              Dimmed = FALSE;
   BOOLEAN              SwallowTouch = FALSE;
   TB_BOOT_INTENT       Intent = TbBootUnspecified;
@@ -1835,15 +1987,34 @@ UefiMain (
   ChargerPon = ((volatile UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] == TB_CHARGER_MODE_MAGIC;
   mBootVolume = Tb710fuBootVolume ();
   MenuRequested = ConsumeMenuRequest ();
-  // Always consume both copies, including resets that retain DDR.
-  if (TbMenuReturn (mBootVolume, FALSE)) {
+  Retry = TbTakeReturn (mBootVolume);
+  if (MenuRequested) {
+    Retry = TbReturnPending;  // legacy DDR hold wins over a conflicting request
+  }
+  if ((Retry != TbReturnIdle) && (Retry != TbReturnAbsent)) {
     MenuRequested = TRUE;
     SerialPrint ("ENTRY: return hold=1\r\n");
   }
   Status = InitGraphics ();
+  if (ChargerPon) {
+    ((volatile UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] = 0;
+    Intent = MenuAblBootIntent (&AblFailure);
+  }
+  // Always sample before starting ADSP. Fastboot reboot is often classified
+  // as a normal boot even when VBUS is still present. Never let a connected
+  // cable steal a consumed OS retry or restart its charging countdown.
+  if (!MenuRequested) {
+    UsbMv = MenuUsbMv ();
+    if ((UsbMv < 4000U) && (!ChargerPon || (Intent == TbBootNormal))) {
+      // Reject a transient low while the PC port is being re-enumerated.
+      // A positive result here still needs a fresh confirmation at expiry.
+      gBS->Stall (60000);
+      UsbMv = MenuUsbMv ();
+    }
+  }
+  mBootPath = TbMenuPath (ChargerPon, MenuRequested, Intent, UsbMv);
   if (EFI_ERROR (Status)) {
-    // Do not hand an uncertain charge boot to an OS or the Linux fallback.
-    if (ChargerPon || MenuRequested) {
+    if (ChargerPon || (mBootPath != TbMenuNormal)) {
       return EFI_ABORTED;
     }
     return Tb710fuStartTarget (mBootVolume);
@@ -1854,16 +2025,12 @@ UefiMain (
   gBS->LocateProtocol (&gTb710fuBatteryProtocolGuid, NULL, (VOID **)&mBattery);
   gBS->LocateProtocol (&gTb710fuPanelPowerProtocolGuid, NULL, (VOID **)&mPanelPower);
 
-  if (ChargerPon) {
-    ((volatile UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] = 0;
-    Intent = MenuAblBootIntent (&AblFailure);
-    if (!MenuRequested && TbChargeCandidate (Intent)) {
-      UsbMv = MenuUsbMv ();
-    }
-  }
-  mBootPath = TbMenuPath (ChargerPon, MenuRequested, Intent, UsbMv);
-
   ZeroMem (&mUiState, sizeof (mUiState));
+  // Ordinary picker boots also get a live gauge. A cable candidate still
+  // must pass both VBUS checks. Never load ADSP on a one-shot retry boot.
+  if (mBootPath == TbMenuNormal) {
+    (VOID)StartGauge ();
+  }
   mTargetTimeout = (INTN)PcdGet16 (PcdMenuTimeoutSeconds);
   RefreshHardwareStatus ();
 
@@ -1879,12 +2046,18 @@ UefiMain (
     ZeroMem (&BootKeys, sizeof (BootKeys));
     if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &BootKeys))) {
       ForceMenu = ForceMenu || BootKeys.VolumeUp || BootKeys.VolumeDown;
+      RetryAllowed = !BootKeys.Power && !BootKeys.VolumeUp && !BootKeys.VolumeDown &&
+                     mAndroidSlotOk && (mSlotInfo.Boot[TB710FU_SLOT_A].Matches == 1) &&
+                     mSlotInfo.Boot[TB710FU_SLOT_A].Active &&
+                     !Tb710fuHoldForAndroid (&mSlotInfo.Boot[TB710FU_SLOT_A]);
     } else {
       ZeroMem (&BootKeys, sizeof (BootKeys));
     }
     if ((mBootPath == TbMenuChargeWindow) &&
         (BootKeys.Power || BootKeys.VolumeUp || BootKeys.VolumeDown)) {
+      ManualGauge = TbVbusPresent (UsbMv);
       mBootPath = TbMenuHold;
+      mWaitKeyRelease = TRUE;
     }
     TimeoutMs = (ForceMenu || (mTargetTimeout <= 0)) ? 0 :
                 (UINT32)MIN (MAX (mTargetTimeout, 3), 3600) * 1000U;
@@ -1905,9 +2078,29 @@ UefiMain (
   mSerialRequestedAndroid = FALSE;
   mAndroidHandoffRequested = FALSE;
 
+  if ((Retry == TbReturnAndroid) || (Retry == TbReturnTarget)) {
+    // Already consumed and verified idle. No ADSP start, timer or second
+    // reset on this boot, even if the cable remains attached or EFI returns.
+    if (RetryAllowed) {
+      if (Retry == TbReturnAndroid) {
+        SerialPrint ("ENTRY: retry android\r\n");
+        (VOID)BootAndroidHandoff ();
+        if (mAndroidHandoffRequested) {
+          return EFI_SUCCESS;
+        }
+      } else {
+        SerialPrint ("ENTRY: retry " TB_TARGET_NAME "\r\n");
+        (VOID)BootDefaultSystem ();
+      }
+    } else {
+      SerialPrint ("ENTRY: retry canceled by key or slot guard\r\n");
+    }
+    mWaitKeyRelease = TRUE;
+    mWaitTouchRelease = TRUE;
+  }
   FullRedraw (LastSeconds);
   ResetInputLatch ();
-  if (mBootPath == TbMenuChargeWindow) {
+  if ((mBootPath == TbMenuChargeWindow) || ManualGauge) {
     ChargeStart = GetPerformanceCounter ();
   }
 
@@ -1918,15 +2111,22 @@ UefiMain (
 
     if ((mBootPath != TbMenuNormal) &&
         (Now.Power || Now.VolumeUp || Now.VolumeDown || mTouchDownLatch || TouchTap)) {
-      // Cancel on touch-down too. A finger held across zero must not lose
-      // the menu before the UI receives its tap on release.
+      // Consume the gesture that cancels charging, including a held contact.
+      // Its release must not launch the selected OS or a maintenance action.
       if (mBootPath == TbMenuChargeWindow) {
+        ManualGauge = TbVbusPresent (UsbMv);
         mBootPath = TbMenuHold;
         TimeoutMs = 0;
         LastSeconds = MAX_UINT32;
         mUiState.SecondsLeft = LastSeconds;
         UiRedrawTopBar (&mSurface, &mUiState);
         SerialPrint ("ENTRY: input canceled charge\r\n");
+        mWaitKeyRelease = Now.Power || Now.VolumeUp || Now.VolumeDown;
+        mWaitTouchRelease = mTouchDownLatch;
+        mTouchDownLatch = FALSE;
+        mLastEdges = Now;
+        ElapsedMs = 0;
+        continue;
       }
       ElapsedMs = 0;
       if (Dimmed) {
@@ -2209,6 +2409,19 @@ UefiMain (
     }
     BatteryTickMs += 10U;
 
+    // A physical cancellation keeps the picker interactive. If the user
+    // stays, a second VBUS sample after the original window can enable the
+    // gauge, never the charging UI, unplug shutdown, or an OS countdown.
+    if (ManualGauge && !PendingConfirm && !Now.Power && !Now.VolumeUp &&
+        !Now.VolumeDown && !mTouchDownLatch &&
+        (GetTimeInNanoSecond (GetPerformanceCounter () - ChargeStart) >=
+         (UINT64)TB_CHARGE_WINDOW_MS * 1000000U)) {
+      ManualGauge = FALSE;
+      if ((TbChargeStage () == TbDspIdle) && TbVbusPresent (MenuUsbMv ())) {
+        (VOID)StartGauge ();
+      }
+    }
+
     // A cold plug can precede the ADC service. Only retry an unavailable
     // sample, never a measured disconnect, and never restart the countdown.
     if ((mBootPath == TbMenuChargeWindow) && (UsbMv == MAX_UINT32) &&
@@ -2222,7 +2435,7 @@ UefiMain (
       }
       PrintEntry (ChargerPon, MenuRequested, Intent, UsbMv, TimeoutMs, AblFailure);
       RepeatedEntry = TRUE;
-    } else if (!RepeatedEntry && ChargerPon &&
+    } else if (!RepeatedEntry && (ChargerPon || TbVbusPresent (UsbMv)) &&
                (((mBootPath == TbMenuChargeWindow) ? ElapsedMs : BatteryTickMs) >= 1500U)) {
       PrintEntry (ChargerPon, MenuRequested, Intent, UsbMv, TimeoutMs, AblFailure);
       RepeatedEntry = TRUE;
@@ -2252,10 +2465,15 @@ UefiMain (
         if (mBootPath == TbMenuChargeWindow) {
           mBootPath = TbMenuHold;
           Status = RunUefiChargerUi ();
+          UiReleaseCharger ();
+          mWaitKeyRelease = TRUE;
+          mWaitTouchRelease = TRUE;
           if (EFI_ERROR (Status)) {
             return Status;
           }
         } else {
+          mWaitKeyRelease = Now.Power || Now.VolumeUp || Now.VolumeDown;
+          mWaitTouchRelease = mTouchDownLatch;
           SerialPrint ("ENTRY: charge canceled at recheck\r\n");
         }
         ElapsedMs = 0;
@@ -2276,10 +2494,11 @@ UefiMain (
       ElapsedMs = 0;
     }
 
-    // 仅在倒计时秒数真正变化或每 5 秒刷新电量时局刷顶栏，零多余重绘
+    // Keep the link serviced even behind a confirmation dialog.
+    BOOLEAN GaugeChanged = PollPickerGauge ();
     if (!PendingConfirm) {
       UINT32   CurSec   = TimeoutLeft (ElapsedMs, TimeoutMs);
-      BOOLEAN  TopDirty = FALSE;
+      BOOLEAN  TopDirty = GaugeChanged;
 
       if (CurSec != LastSeconds) {
         LastSeconds          = CurSec;
@@ -2288,8 +2507,10 @@ UefiMain (
       }
       if (BatteryTickMs >= 5000U) {
         BatteryTickMs = 0U;
-        RefreshPickerBattery ();
-        TopDirty = TRUE;
+        if (!GaugeSession ()) {
+          RefreshPickerBattery ();
+          TopDirty = TRUE;
+        }
       }
       if (TopDirty) {
         UiRedrawTopBar (&mSurface, &mUiState);

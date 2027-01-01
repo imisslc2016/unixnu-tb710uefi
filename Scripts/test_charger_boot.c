@@ -78,10 +78,13 @@ int main(void) {
             uint32_t mv=voltages[i];
             int valid=mv>=4000 && mv<=22000;
             TB_MENU_PATH path=TbMenuPath(pon,once,(TB_BOOT_INTENT)abl,mv);
-            assert((path==TbMenuNormal)==(!once && (!pon || abl==TbBootNormal)));
-            assert((path==TbMenuChargeWindow)==
-                   (!once && pon && ((valid && (abl==TbBootUnspecified || abl==TbBootKeepCharger || abl==TbBootInvalid)) ||
-                                    (mv==UINT32_MAX && abl==TbBootKeepCharger))));
+            // USB power wins over warm/normal or missing boot flags. With
+            // no confirmed power, a stale PON alone cannot start a system.
+            int window=!once && (valid || mv==UINT32_MAX);
+            int normal=!once && mv<4000 && (!pon || abl==TbBootNormal);
+            assert((path==TbMenuNormal)==normal);
+            assert((path==TbMenuChargeWindow)==window);
+            assert((path==TbMenuHold)==(!window && !normal));
             assert(path==TbMenuNormal || path==TbMenuHold || path==TbMenuChargeWindow);
             ++cases;
           }
@@ -97,13 +100,18 @@ int main(void) {
     assert(TbAblIntent(NULL,0,TbBootKeepCharger)==TbBootKeepCharger);
     assert(TbMenuPath(1,0,TbBootKeepCharger,0)==TbMenuHold);
     assert(TbMenuPath(1,0,TbBootKeepCharger,UINT32_MAX)==TbMenuChargeWindow);
-    assert(TbMenuPath(1,0,TbBootUnspecified,UINT32_MAX)==TbMenuHold);
-    assert(TbMenuPath(1,0,TbBootNormal,5000)==TbMenuNormal);
+    assert(TbMenuPath(1,0,TbBootUnspecified,UINT32_MAX)==TbMenuChargeWindow);
+    assert(TbMenuPath(1,0,TbBootNormal,5000)==TbMenuChargeWindow);
     assert(TbMenuPath(1,1,TbBootNormal,5000)==TbMenuHold);
-    assert(TbMenuPath(1,0,TbBootConflict,5000)==TbMenuHold);
+    assert(TbMenuPath(1,0,TbBootConflict,5000)==TbMenuChargeWindow);
     assert(TB_CHARGE_WINDOW_MS==5000U);
     assert(TbMenuPath(1,0,TbBootInvalid,5000)==TbMenuChargeWindow);
     assert(TbMenuPath(1,0,TbBootInvalid,0)==TbMenuHold);
-    assert(TbMenuPath(1,0,TbBootInvalid,UINT32_MAX)==TbMenuHold);
+    assert(TbMenuPath(1,0,TbBootInvalid,UINT32_MAX)==TbMenuChargeWindow);
+    assert(TbMenuPath(0,0,TbBootNormal,5000)==TbMenuChargeWindow);
+    assert(TbMenuPath(0,0,TbBootUnspecified,5000)==TbMenuChargeWindow);
+    assert(TbMenuPath(0,1,TbBootNormal,5000)==TbMenuHold);
+    assert(TbMenuPath(0,0,TbBootUnspecified,0)==TbMenuNormal);
+    assert(TbMenuPath(0,0,TbBootNormal,22001)==TbMenuHold);
     printf("PASS boot intent, conflicts, bounded cmdline/bootconfig, %u power/DDR cases\n",cases);
 }

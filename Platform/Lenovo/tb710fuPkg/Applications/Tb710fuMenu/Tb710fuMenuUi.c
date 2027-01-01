@@ -1327,6 +1327,45 @@ DrawCardIcon (
 
 STATIC
 VOID
+AppendPower (CHAR16 *Text, UINTN Max, TB_POWER_SOURCE Source, UINT32 Tenths)
+{
+  Str16Append (Text, Max, Source == TbPowerUsb ? L"USB " : L"电池 ");
+  Str16AppendU32 (Text, Max, Tenths / 10U);
+  Str16Append (Text, Max, L".");
+  Str16AppendU32 (Text, Max, Tenths % 10U);
+  Str16Append (Text, Max, L" W");
+}
+
+// Both the top bar and the system information page use a 48-char buffer.
+VOID
+UiFormatBattery (OUT CHAR16 *Text, IN CONST TB710FU_UI_STATE *State)
+{
+  Str16Clear (Text);
+  if (State->HasBattery) {
+    if (!State->BatteryGauge) {
+      Str16Append (Text, 48, L"~");
+    }
+    Str16AppendU32 (Text, 48, State->BatteryPercent);
+    Str16Append (Text, 48, L"%");
+  } else {
+    Str16Append (Text, 48, State->BatteryGauge ? L"--%" : L"电池不可用");
+  }
+  if (State->BatteryCharging) {
+    Str16Append (Text, 48, L" · 充电中");
+  } else if (State->BatteryFull) {
+    Str16Append (Text, 48, L" · 已充满");
+  }
+  if (State->BatteryPd) {
+    Str16Append (Text, 48, L" · PD");
+  }
+  if (State->BatterySource != TbPowerUnknown) {
+    Str16Append (Text, 48, L" · ");
+    AppendPower (Text, 48, State->BatterySource, State->BatteryTenths);
+  }
+}
+
+STATIC
+UINT32
 DrawBatteryWidget (
   IN CONST TB710FU_UI_SURFACE  *S,
   IN INT32                     RightX,
@@ -1343,19 +1382,7 @@ DrawBatteryWidget (
   INT32   FillW;
   UINT32  FillColor;
 
-  Str16Clear (Text);
-  if (State->HasBattery) {
-    Str16AppendU32 (Text, 48, State->BatteryPercent);
-    Str16Append (Text, 48, L"%");
-    if (State->BatteryCharging) {
-      Str16Append (Text, 48, L" · 充电中");
-    } else if (State->BatteryFull) {
-      Str16Append (Text, 48, L" · 已充满");
-    }
-  } else {
-    Str16Append (Text, 48, L"电池不可用");
-  }
-
+  UiFormatBattery (Text, State);
   TextW = MeasureText (Text, FONT_SMALL);
   DrawTextAlpha (S, Text, RightX - (INT32)TextW, CenterY - 20,
                  State->HasBattery ? UI_COLOR_TEXT : UI_COLOR_WARN, 230U, FONT_SMALL);
@@ -1375,6 +1402,7 @@ DrawBatteryWidget (
       FillRoundedRectAA (S, IconX + 5, IconY + 5, FillW, IconH - 10, 4, FillColor, 255U);
     }
   }
+  return TextW + (State->HasBattery ? 92U : 12U);
 }
 
 //
@@ -1477,7 +1505,6 @@ DrawTopBarInternal (
   INT32   PillX;
   INT32   PillY   = CenterY - PillH / 2;
   INT32   RightEdge;
-  CHAR16  BatStr[48];
   UINT32  BatW;
 
   // 左上角精简系统遥测
@@ -1485,22 +1512,7 @@ DrawTopBarInternal (
 
   // 右上角电量
   RightEdge = (INT32)S->Width - MarginX;
-  DrawBatteryWidget (S, RightEdge, CenterY, State);
-
-  // 估算电池组件左边界，避免倒计时胶囊与电量重叠
-  Str16Clear (BatStr);
-  if (State->HasBattery) {
-    Str16AppendU32 (BatStr, 48, State->BatteryPercent);
-    Str16Append (BatStr, 48, L"%");
-    if (State->BatteryCharging) {
-      Str16Append (BatStr, 48, L" · 充电中");
-    } else if (State->BatteryFull) {
-      Str16Append (BatStr, 48, L" · 已充满");
-    }
-    BatW = MeasureText (BatStr, FONT_SMALL) + 92U;
-  } else {
-    BatW = MeasureText (L"电池不可用", FONT_SMALL) + 12U;
-  }
+  BatW = DrawBatteryWidget (S, RightEdge, CenterY, State);
 
   // 自动启动倒计时胶囊
   Str16Clear (PillText);
@@ -2243,6 +2255,15 @@ STATIC INT32    mChargerStaticBW = 0;
 STATIC INT32    mChargerStaticBH = 0;
 
 VOID
+UiReleaseCharger (VOID)
+{
+  if (mChargerStatic != NULL) {
+    FreePool (mChargerStatic);
+    mChargerStatic = NULL;
+  }
+}
+
+VOID
 UiRenderCharger (
   IN CONST TB710FU_UI_SURFACE  *Surface,
   IN CONST TB_CHARGE_VIEW      *View,
@@ -2292,6 +2313,9 @@ UiRenderCharger (
   }
 
   if (AnimateOnly) {
+    if (Surface->ShadowFb == NULL) {
+      return;
+    }
     INT32  Row;
     INT32  Deg0 = -90;
     INT32  Deg1 = ChgProgressDeg1 (Pct);
@@ -2354,16 +2378,17 @@ UiRenderCharger (
       Str16Append (Power, 24, L"-- W");
     } else {
       // Input and net battery power describe different points in the circuit.
-      Str16Append (Power, 24, View->PowerSource == TbPowerUsb ? L"USB " : L"电池 ");
-      Str16AppendU32 (Power, 24, View->PowerTenths / 10U);
-      Str16Append (Power, 24, L".");
-      Str16AppendU32 (Power, 24, View->PowerTenths % 10U);
-      Str16Append (Power, 24, L" W");
+      AppendPower (Power, 24, View->PowerSource, View->PowerTenths);
     }
     DrawTextCentered (Surface, Power, Cx, RowY + WattH * 21 / 10, CHG_COL_SUBTEXT, FONT_BODY);
     BlitRect (Surface, Rx, Ry, Rw, Rh);
   }
 
+  // Direct GOP rendering still updates SOC on changes. Only the animated
+  // gloss needs a cached shadow buffer.
+  if (Surface->ShadowFb == NULL) {
+    return;
+  }
   /* Snapshot the ring box as the static cache before blending gloss */
   if ((mChargerStatic == NULL) ||
       (mChargerStaticX0 != X0) || (mChargerStaticY0 != Y0) ||
@@ -2497,6 +2522,46 @@ UiRenderConfirm (
   BlitRect (Surface, 0, 0, (INT32)Surface->Width, (INT32)Surface->Height);
 }
 
+STATIC
+VOID
+DrawInfoRow (
+  CONST TB710FU_UI_SURFACE *Surface,
+  CONST TB710FU_UI_INFO_ROW *Rows,
+  UINTN Idx, INT32 BoxX, INT32 BoxW, INT32 Y
+  )
+{
+  if ((Idx & 1U) == 0U) {
+    FillRoundedRectAA (Surface, BoxX + 64, Y - 10, BoxW - 128, 66, 12, 0x001E2531U, 180U);
+  }
+  DrawTextAlpha (Surface, Rows[Idx].Label, BoxX + 94, Y + 4, UI_COLOR_SUBTEXT, 255U, FONT_SMALL);
+  DrawTextAlpha (Surface, Rows[Idx].Value, BoxX + 460, Y + 4, Rows[Idx].ValueColor, 255U, FONT_SMALL);
+}
+
+VOID
+UiRedrawInfoRow (
+  IN CONST TB710FU_UI_SURFACE   *Surface,
+  IN CONST TB710FU_UI_INFO_ROW  *Rows,
+  IN UINTN                      RowCount,
+  IN UINTN                      Index
+  )
+{
+  INT32 BoxW = 1660;
+  INT32 BoxH = 330 + (INT32)RowCount * 74;
+  INT32 BoxX = ((INT32)Surface->Width - BoxW) / 2;
+  INT32 BoxY;
+  INT32 Y;
+  if (BoxH > (INT32)Surface->Height - 160) {
+    BoxH = (INT32)Surface->Height - 160;
+  }
+  BoxY = ((INT32)Surface->Height - BoxH) / 2;
+  Y = BoxY + 186 + (INT32)Index * 74;
+  if ((Index < RowCount) && (Y + 68 < BoxY + BoxH - 120)) {
+    FillRectSolid (Surface, BoxX + 64, Y - 10, BoxW - 128, 66, COLOR_MODAL_BG);
+    DrawInfoRow (Surface, Rows, Index, BoxX, BoxW, Y);
+    BlitRect (Surface, BoxX + 64, Y - 10, BoxW - 128, 66);
+  }
+}
+
 VOID
 UiRenderInfoModal (
   IN CONST TB710FU_UI_SURFACE   *Surface,
@@ -2529,11 +2594,7 @@ UiRenderInfoModal (
 
   Y = BoxY + 186;
   for (Idx = 0; (Idx < RowCount) && (Y + 68 < BoxY + BoxH - 120); Idx++) {
-    if ((Idx & 1U) == 0U) {
-      FillRoundedRectAA (Surface, BoxX + 64, Y - 10, BoxW - 128, 66, 12, 0x001E2531U, 180U);
-    }
-    DrawTextAlpha (Surface, Rows[Idx].Label, BoxX + 94, Y + 4, UI_COLOR_SUBTEXT, 255U, FONT_SMALL);
-    DrawTextAlpha (Surface, Rows[Idx].Value, BoxX + 460, Y + 4, Rows[Idx].ValueColor, 255U, FONT_SMALL);
+    DrawInfoRow (Surface, Rows, Idx, BoxX, BoxW, Y);
     Y += 74;
   }
 

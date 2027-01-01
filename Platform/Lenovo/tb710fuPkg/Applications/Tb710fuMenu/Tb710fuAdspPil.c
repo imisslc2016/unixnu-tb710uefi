@@ -1,5 +1,5 @@
 /** @file
-  Off-mode ADSP bootstrap for the TB710FU. Adapted from Rayalexs'
+  Shared picker / off-mode ADSP session for the TB710FU. Adapted from Rayalexs'
   limingerf/unixnu-tb710uefi#5 (97caa21) and the working TB710FU
   XNU SMEM/GLINK implementation. No charger configuration writes.
   SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -28,6 +28,7 @@
 #define TB_IPCC_SEND_ID       0x40600CU
 #define TB_IPCC_SMP2P         0x00030002U
 #define TB_IPCC_ADSP_GLINK    0x00030000U
+#define TB_IPCC_RECV_DISABLE   0x406018U
 #define TB_IPCC_RECV_CLEAR     0x40601CU   /* WRITE-ONLY (qcom-ipcc.c) */
 #define TB_IPCC_RECV_ENABLE    0x406014U   /* WRITE-ONLY (qcom_ipcc_unmask_irq) */
 #define SMP2P_MAGIC     0x504D5324U   /* "$SMP" */
@@ -81,6 +82,10 @@ typedef struct {
   UINT32            Span;
   UINT32            HashOffset;
   UINT32            HashSize;
+  EFI_FILE_PROTOCOL *File;
+  UINTN             Read;
+  EFI_PHYSICAL_ADDRESS Metadata;
+  UINT64            Attributes;
 } TB_DSP_IMAGE;
 
 STATIC
@@ -147,36 +152,60 @@ CheckDspImage (TB_DSP_IMAGE *Image)
   return Image->Span <= Image->Limit;
 }
 
+STATIC TB_DSP_IMAGE mDtb  = { .Id = TB_ADSP_DTB_PAS_ID, .Base = 0x9DE80000U,
+                              .Limit = 0x80000U, .Machine = ELF32_EM_DTB };
+STATIC TB_DSP_IMAGE mAdsp = { .Id = TB_ADSP_PAS_ID, .Base = 0x9DF00000U,
+                              .Limit = 0x4080000U, .Machine = ELF32_EM_HEXAGON };
+STATIC TB_DSP_STAGE mStage;
+
 STATIC
 BOOLEAN
-ReadDspImage (TB_DSP_IMAGE *Image, CHAR16 *Path)
+OpenDspImage (TB_DSP_IMAGE *Image, CHAR16 *Path)
 {
-  EFI_FILE_PROTOCOL *File;
   UINT64 Size;
-  UINTN Offset;
-  if (EFI_ERROR (Tb710fuOpenPayload (Tb710fuBootVolume (), Path, &File, &Size))) {
-    return FALSE;
-  }
-  if ((Size < sizeof (TB_ELF32_EHDR)) || (Size > Image->Limit)) {
-    File->Close (File);
+  if (EFI_ERROR (Tb710fuOpenPayload (Tb710fuBootVolume (), Path, &Image->File, &Size)) ||
+      (Size < sizeof (TB_ELF32_EHDR)) || (Size > Image->Limit)) {
     return FALSE;
   }
   Image->Size = (UINTN)Size;
   Image->Data = AllocatePool (Image->Size);
-  if (Image->Data == NULL) {
-    File->Close (File);
+  return Image->Data != NULL;
+}
+
+STATIC
+VOID
+DropDspImage (TB_DSP_IMAGE *Image)
+{
+  if (Image->File != NULL) {
+    Image->File->Close (Image->File);
+    Image->File = NULL;
+  }
+  if (Image->Data != NULL) {
+    FreePool (Image->Data);
+    Image->Data = NULL;
+    Image->Ph = NULL;
+  }
+}
+
+// Read one chunk per UI iteration. Neither PAS domain is touched until both
+// files on the launching volume are complete and the layouts are validated.
+STATIC
+BOOLEAN
+ReadDspChunk (TB_DSP_IMAGE *Image)
+{
+  UINTN Want = MIN (SIZE_1MB, Image->Size - Image->Read);
+  UINTN Read = Want;
+  if (EFI_ERROR (Image->File->Read (Image->File, &Read, Image->Data + Image->Read)) ||
+      (Read != Want)) {
     return FALSE;
   }
-  for (Offset = 0; Offset < Image->Size; ) {
-    UINTN Want = MIN (SIZE_1MB, Image->Size - Offset);
-    UINTN Read = Want;
-    if (EFI_ERROR (File->Read (File, &Read, Image->Data + Offset)) || (Read != Want)) {
-      break;
-    }
-    Offset += Read;
+  Image->Read += Read;
+  if (Image->Read == Image->Size) {
+    EFI_STATUS Status = Image->File->Close (Image->File);
+    Image->File = NULL;
+    return !EFI_ERROR (Status) && CheckDspImage (Image);
   }
-  File->Close (File);
-  return (Offset == Image->Size) && CheckDspImage (Image);
+  return TRUE;
 }
 
 STATIC
@@ -207,13 +236,24 @@ BOOLEAN
 StartImage (TB_DSP_IMAGE *Image)
 {
   EFI_PHYSICAL_ADDRESS Metadata = MAX_UINT32;
+  EFI_GCD_MEMORY_SPACE_DESCRIPTOR Range;
   UINTN I;
-  // PAS owns this page range until reset. Never hand this temporary DSP to an OS.
+  // PAS can retain the metadata. Keep the pages until *both* authenticated
+  // images have shut down, then restore the original GCD attributes.
   if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData,
-                                     EFI_SIZE_TO_PAGES (SIZE_64KB), &Metadata)) ||
-      EFI_ERROR (gDS->SetMemorySpaceAttributes (Metadata, SIZE_64KB, EFI_MEMORY_UC))) {
+                                     EFI_SIZE_TO_PAGES (SIZE_64KB), &Metadata))) {
     return FALSE;
   }
+  if (EFI_ERROR (gDS->GetMemorySpaceDescriptor (Metadata, &Range)) ||
+      (Range.Length < SIZE_64KB) || (Metadata < Range.BaseAddress) ||
+      (Metadata - Range.BaseAddress > Range.Length - SIZE_64KB) ||
+      EFI_ERROR (gDS->SetMemorySpaceAttributes (Metadata, SIZE_64KB, EFI_MEMORY_UC))) {
+    gBS->FreePages (Metadata, EFI_SIZE_TO_PAGES (SIZE_64KB));
+    return FALSE;
+  }
+  Image->Metadata = Metadata;
+  Image->Attributes = Range.Attributes;
+  ZeroMem ((VOID *)(UINTN)Metadata, SIZE_64KB);
   CopyMem ((VOID *)(UINTN)Metadata, Image->Data, Image->Ph[0].p_filesz);
   CopyMem ((VOID *)(UINTN)(Metadata + Image->Ph[0].p_filesz),
            Image->Data + Image->HashOffset, Image->HashSize);
@@ -300,7 +340,13 @@ TbRpmhVoteActive (
 {
   UINT32  Ctrl;
   UINT32  Timeout;
+  UINT32  Irq = MmioRead32 (R->IrqEnable);
 
+  // Do not re-trigger or cancel another client's command.
+  if ((MmioRead32 (R->CmdEnable) != 0) ||
+      ((MmioRead32 (R->Ctrl) & TB_TCS_AMC_TRIGGER) != 0)) {
+    return EFI_NOT_READY;
+  }
   /* 1. Clear AMC trigger then enable (HW requirement before re-arming). */
   Ctrl = MmioRead32 (R->Ctrl);
   MmioWrite32 (R->Ctrl, Ctrl & ~TB_TCS_AMC_TRIGGER);
@@ -322,11 +368,11 @@ TbRpmhVoteActive (
 
   /* 2. Enable TCS0 IRQ and program cmd slot 0 (WRITE, LEN=8, RESP_REQ). */
   MmioWrite32 (R->IrqClear, BIT0);
-  MmioWrite32 (R->IrqEnable, MmioRead32 (R->IrqEnable) | BIT0);
+  MmioWrite32 (R->IrqEnable, Irq | BIT0);
   MmioWrite32 (R->MsgId, TB_CMD_MSGID_WRITE | TB_CMD_MSGID_RESP | 8U);
   MmioWrite32 (R->Addr, Addr);
   MmioWrite32 (R->Data, Data);
-  MmioWrite32 (R->CmdEnable, MmioRead32 (R->CmdEnable) | BIT0);
+  MmioWrite32 (R->CmdEnable, BIT0);
 
   /* 3. Arm AMC and trigger. */
   MmioWrite32 (R->Ctrl, TB_TCS_AMC_ENABLE);
@@ -346,6 +392,7 @@ TbRpmhVoteActive (
       MmioWrite32 (R->Ctrl, Ctrl & ~(TB_TCS_AMC_TRIGGER | TB_TCS_AMC_ENABLE));
       MmioWrite32 (R->CmdEnable, 0U);
       MmioWrite32 (R->IrqClear, BIT0);
+      MmioWrite32 (R->IrqEnable, Irq);
       return EFI_SUCCESS;
     }
   }
@@ -396,21 +443,22 @@ PowerDomains (VOID)
 
 STATIC
 BOOLEAN
-AdspLoadState (VOID)
+AdspLoadState (BOOLEAN On)
 {
   volatile UINT32 *Q = (volatile UINT32 *)(UINTN)TB_QMP_BASE;
   UINT32           Off;
   UINT32           Size;
   UINT32           Wait;
   UINT32           Words[QMP_MSG_LEN / 4U];
-  CONST CHAR8     *Msg = "{class: image, res: load_state, name: adsp, val: on}";
+  CONST CHAR8     *Msg = On ? "{class: image, res: load_state, name: adsp, val: on}" :
+                              "{class: image, res: load_state, name: adsp, val: off}";
   UINT32           MsgLen;
   UINT32           Index;
   Off = Q[Q_MCORE_MBOX_OFF];
   Size = Q[Q_MCORE_MBOX_SIZE];
   if ((Q[0] != QMP_MAGIC) || (Q[1] != QMP_VERSION) || ((Off & 3) != 0) ||
       (Off < 0x40U) || (Size < QMP_MSG_LEN) || (Off > 0x400U - QMP_MSG_LEN - 4) ||
-      (Size > 0x400U - Off)) {
+      (Size > 0x400U - Off) || (MmioRead32 (TB_QMP_BASE + Off) != 0)) {
     return FALSE;
   }
   /* qmp_open(): ack UCORE link, raise MCORE link, kick, wait ack */
@@ -450,7 +498,8 @@ AdspLoadState (VOID)
   }
   /* qmp_send(): 32-bit only message RAM; first word = length (64), then data */
   MsgLen = (UINT32)AsciiStrLen (Msg);
-  if (MsgLen >= QMP_MSG_LEN) {
+  if ((MsgLen >= QMP_MSG_LEN) || (Off != Q[Q_MCORE_MBOX_OFF]) ||
+      (Size != Q[Q_MCORE_MBOX_SIZE]) || (MmioRead32 (TB_QMP_BASE + Off) != 0)) {
     return FALSE;
   }
   ZeroMem (Words, sizeof (Words));
@@ -459,7 +508,7 @@ AdspLoadState (VOID)
     MmioWrite32 (TB_QMP_BASE + Off + 4U + Index * 4U, Words[Index]);
   }
   MmioWrite32 (TB_QMP_BASE + Off, QMP_MSG_LEN);
-  __asm__ volatile ("dmb sy" ::: "memory");
+  MemoryFence ();
   MmioWrite32 (TB_IPCC_SEND_ID, TB_IPCC_AOP_QMP);
   for (Wait = 0; Wait < 1000U; Wait++) {
     if (MmioRead32 (TB_QMP_BASE + Off) == 0U) {
@@ -476,7 +525,36 @@ STATIC QcomGlink mGlink;
 STATIC QcomGlinkChannel *mBatteryChannel;
 STATIC UINT8 mBatteryBuffers[4][560];
 STATIC TB_CHARGE_STATE mGauge;
-STATIC BOOLEAN mNeedReset;
+STATIC UINT32 mWaitStart;
+STATIC UINT32 mLastKick;
+STATIC volatile UINT32 *mMaster;
+STATIC volatile UINT32 *mSlave;
+STATIC volatile UINT32 *mDesc;
+STATIC CONST CHAR8 *mStopReason;
+
+STATIC
+BOOLEAN
+LockSmem (VOID)
+{
+  UINTN Try;
+  for (Try = 0; Try < 1000; Try++) {
+    MmioWrite32 (TB_TCSR_MUTEX3, 1);
+    if (MmioRead32 (TB_TCSR_MUTEX3) == 1) {
+      MemoryFence ();
+      return TRUE;
+    }
+    MicroSecondDelay (10);
+  }
+  return FALSE;
+}
+
+STATIC
+VOID
+UnlockSmem (VOID)
+{
+  MemoryFence ();
+  MmioWrite32 (TB_TCSR_MUTEX3, 0);
+}
 
 STATIC
 UINT8 *
@@ -485,29 +563,72 @@ SmemItem (UINT16 Item, UINT32 Size, BOOLEAN Create)
   UINT32 Offset;
   UINT32 Actual;
   if (Create) {
-    UINTN Try;
     INTN Rc;
-    for (Try = 0; Try < 1000; Try++) {
-      MmioWrite32 (TB_TCSR_MUTEX3, 1);
-      if (MmioRead32 (TB_TCSR_MUTEX3) == 1) {
-        break;
-      }
-      MicroSecondDelay (10);
-    }
-    if (Try == 1000) {
+    if (!LockSmem ()) {
       return NULL;
     }
     Rc = qcom_smem_alloc (&mSmem, &mPart, Item, Size);
-    MmioWrite32 (TB_TCSR_MUTEX3, 0);
+    UnlockSmem ();
     if ((Rc != QcomSmemOk) && (Rc != QcomSmemExists)) {
       return NULL;
     }
   }
   if ((qcom_smem_find (&mSmem, &mPart, Item, &Offset, &Actual) != QcomSmemOk) ||
-      (Actual < Size) || ((Offset & 3) != 0)) {
+      (Actual < Size) || ((Offset & 3) != 0) || ((UINT64)Offset + Actual > mSmem.size)) {
     return NULL;
   }
-  return (UINT8 *)(UINTN)(TB_SMEM_ADDR + Offset);
+  return (UINT8 *)(mSmem.base + Offset);
+}
+
+// SMP2P v1 in the APSS <-> ADSP private partition. Reject malformed headers,
+// ambiguous names, the wrong direction and a stop ACK from an old session.
+STATIC
+volatile UINT32 *
+KernelWord (BOOLEAN Outbound)
+{
+  volatile UINT32 *Words = (volatile UINT32 *)SmemItem (Outbound ? 429 : 443, SMP2P_SIZE, FALSE);
+  volatile UINT32 *Found = NULL;
+  CONST CHAR8 *Name = Outbound ? "master-kernel" : "slave-kernel";
+  UINT32 Counts;
+  UINTN I;
+  if ((Words == NULL) || (Words[0] != SMP2P_MAGIC) || ((Words[1] & 0xFFU) != 1U) ||
+      (Words[2] != (Outbound ? (2U << 16) : 2U))) {
+    return NULL;
+  }
+  Counts = Words[3];
+  if (((Counts & 0xFFFFU) > 16U) || ((Counts >> 16) > (Counts & 0xFFFFU))) {
+    return NULL;
+  }
+  for (I = 0; I < (Counts >> 16); I++) {
+    volatile UINT32 *Entry = Words + 5 + I * 5;
+    UINT32 Label[4] = { Entry[0], Entry[1], Entry[2], Entry[3] };
+    if (CompareMem (Label, Name, AsciiStrLen (Name) + 1) == 0) {
+      if (Found != NULL) {
+        return NULL;
+      }
+      Found = Entry + 4;
+    }
+  }
+  return Found;
+}
+
+STATIC
+BOOLEAN
+PeerIdle (VOID)
+{
+  UINT32 Offset;
+  UINT32 Size;
+  INTN Rc;
+  volatile UINT32 *Word;
+  if (qcom_smem_partition (&mSmem, 0, 2, &mPart) != QcomSmemOk) {
+    return FALSE;
+  }
+  Rc = qcom_smem_find (&mSmem, &mPart, 443, &Offset, &Size);
+  if (Rc == QcomSmemMissing) {
+    return TRUE;
+  }
+  Word = KernelWord (FALSE);
+  return (Rc == QcomSmemOk) && (Word != NULL) && (*Word == 0);
 }
 
 STATIC
@@ -515,9 +636,6 @@ BOOLEAN
 PrepareSmp2p (VOID)
 {
   UINT8 *Out;
-  if (qcom_smem_partition (&mSmem, 0, 2, &mPart) != QcomSmemOk) {
-    return FALSE;
-  }
   Out = SmemItem (429, SMP2P_SIZE, TRUE);
   if (Out == NULL) {
     return FALSE;
@@ -532,12 +650,13 @@ PrepareSmp2p (VOID)
   *(UINT16 *)(Out + 14U) = 3U;          /* master-kernel, rdbg, sleepstate */
   *(UINT32 *)(Out + 16U) = 0U;          /* flags */
   CopyMem (Out + 20U,  "master-kernel", 13U);
-  *(UINT32 *)(Out + 36U) = 0U;          /* stop bit clear */
+  mMaster = (volatile UINT32 *)(Out + 36U);
+  *mMaster = 0U;                        /* stop bit clear */
   CopyMem (Out + 40U,  "rdbg", 4U);
   *(UINT32 *)(Out + 56U) = 0U;
   CopyMem (Out + 60U,  "sleepstate", 10U);
   *(UINT32 *)(Out + 76U) = 1U;          /* bit0 = apps awake (topaz Pas.c) */
-  __asm__ volatile ("dmb sy" ::: "memory");
+  MemoryFence ();
   MmioWrite32 (TB_IPCC_SEND_ID, TB_IPCC_SMP2P);
   return TRUE;
 }
@@ -567,35 +686,14 @@ StartLink (VOID)
   volatile UINT32 *Desc;
   UINT8 *Tx;
   UINT8 *Rx;
-  UINTN Wait;
 
-  for (Wait = 0; Wait < 5000; Wait++) {
-    UINT8 *In = SmemItem (443, SMP2P_SIZE, FALSE);
-    if ((In != NULL) && (*(volatile UINT32 *)In == SMP2P_MAGIC) && (In[4] != 0)) {
-      UINT16 N = *(volatile UINT16 *)(In + 14);
-      UINT16 I;
-      for (I = 0; (I < N) && (I < 16); I++) {
-        UINT8 *Entry = In + 20 + I * 20;
-        if ((CompareMem (Entry, "slave-kernel", sizeof ("slave-kernel")) == 0) &&
-            ((*(volatile UINT32 *)(Entry + 16) & 6) == 6)) {
-          goto Ready;
-        }
-      }
-    }
-    if (Wait % 200 == 0) {
-      MmioWrite32 (TB_IPCC_SEND_ID, TB_IPCC_SMP2P);
-    }
-    MicroSecondDelay (1000);
-  }
-  return;
-
-Ready:
   MmioWrite32 (TB_IPCC_SEND_ID, TB_IPCC_SMP2P);
   Desc = (volatile UINT32 *)SmemItem (478, 32, TRUE);
   Tx = SmemItem (479, TB_GLINK_FIFO_SIZE, TRUE);
   if ((Desc == NULL) || (Tx == NULL)) {
     return;
   }
+  mDesc = Desc;
   // RX is owned by ADSP. Do not preallocate item 480 on its behalf.
   Rx = SmemItem (480, TB_GLINK_FIFO_SIZE, FALSE);
   QcomGlinkFifo Out = { &Desc[1], &Desc[0], Tx, TB_GLINK_FIFO_SIZE };
@@ -609,35 +707,306 @@ Ready:
   qcom_glink_poll (&mGlink);
 }
 
+TB_DSP_STAGE
+TbChargeStage (VOID)
+{
+  return mStage;
+}
+
 BOOLEAN
 TbChargeStart (VOID)
 {
-  TB_DSP_IMAGE Dtb  = { .Id = TB_ADSP_DTB_PAS_ID, .Base = 0x9DE80000U,
-                        .Limit = 0x80000U, .Machine = ELF32_EM_DTB };
-  TB_DSP_IMAGE Adsp = { .Id = TB_ADSP_PAS_ID, .Base = 0x9DF00000U,
-                        .Limit = 0x4080000U, .Machine = ELF32_EM_HEXAGON };
-  // These two ranges are within PIL_Reserved in both board maps. Read both
-  // from the launching ESP before starting either image. No FAT writes.
-  if (ReadDspImage (&Dtb, TB_ADSP_DTB_FILE) && ReadDspImage (&Adsp, TB_ADSP_FILE)) {
-    mNeedReset = TRUE;
-    if (PowerDomains () && AdspLoadState () && PrepareSmp2p () &&
-        StartImage (&Dtb) && StartImage (&Adsp)) {
-      StartLink ();
+  if (mStage != TbDspIdle) {
+    return (mStage == TbDspReading) || (mStage == TbDspWaiting) || (mStage == TbDspRunning);
+  }
+  if (!OpenDspImage (&mDtb, TB_ADSP_DTB_FILE) || !OpenDspImage (&mAdsp, TB_ADSP_FILE)) {
+    DropDspImage (&mDtb);
+    DropDspImage (&mAdsp);
+    mStage = TbDspUnavailable;
+    return FALSE;
+  }
+  mStage = TbDspReading;
+  return TRUE;
+}
+
+STATIC
+VOID
+AdvanceLoad (UINT32 Now)
+{
+  if (!ReadDspChunk (mDtb.File != NULL ? &mDtb : &mAdsp)) {
+    mStage = TbDspUnavailable;
+  } else if (mAdsp.File != NULL) {
+    return;
+  } else {
+    // Both ranges lie inside PIL_Reserved on both boards. Never adopt
+    // another loader's live DSP or overwrite its SMP2P entry.
+    mStage = TbDspUnsafe;
+    if (!PeerIdle ()) {
+      mStopReason = "foreign-smp2p";
+    } else if (!PowerDomains ()) {
+      mStopReason = "rpmh-on";
+    } else if (!AdspLoadState (TRUE)) {
+      mStopReason = "qmp-on";
+    } else if (!PrepareSmp2p ()) {
+      mStopReason = "smp2p-init";
+    } else if (!StartImage (&mDtb)) {
+      mStopReason = "start-dtb";
+    } else if (!StartImage (&mAdsp)) {
+      mStopReason = "start-adsp";
+    } else {
+      mWaitStart = Now;
+      mLastKick = Now - 200U;
+      mStage = TbDspWaiting;
     }
   }
-  if (Dtb.Data != NULL) {
-    FreePool (Dtb.Data);
+  DropDspImage (&mDtb);
+  DropDspImage (&mAdsp);
+}
+
+#define TB_SMP_FATAL      BIT0
+#define TB_SMP_READY      (BIT1 | BIT2)
+#define TB_SMP_STOP_ACK   BIT3
+#define TB_SMP_TIMEOUT_MS 5000U
+
+STATIC
+BOOLEAN
+PeerReady (VOID)
+{
+  volatile UINT32 *Slave = KernelWord (FALSE);
+  if ((Slave == NULL) || (*Slave != TB_SMP_READY)) {
+    return FALSE;
   }
-  if (Adsp.Data != NULL) {
-    FreePool (Adsp.Data);
+  mSlave = Slave;
+  return TRUE;
+}
+
+STATIC
+VOID
+AdvanceLink (UINT32 Now)
+{
+  if (PeerReady ()) {
+    mLastKick = Now;
+    StartLink ();
+    mStage = TbDspRunning;
+  } else if (Now - mWaitStart >= TB_SMP_TIMEOUT_MS) {
+    mStage = TbDspUnsafe;
+    mStopReason = "smp2p-ready";
+  } else if (Now - mLastKick >= 200U) {
+    MmioWrite32 (TB_IPCC_SEND_ID, TB_IPCC_SMP2P);
+    mLastKick = Now;
   }
-  return mNeedReset;
+}
+
+// qcom_q6v5_request_stop: set the APSS stop bit, wait for a new ACK from
+// the peer (not a retained bit), then lower the request, including on error.
+STATIC
+CONST CHAR8 *
+RequestStop (OUT UINT32 *AckWord)
+{
+  CONST CHAR8 *Error = "stop-timeout";
+  UINT32 Master;
+  UINTN Wait;
+  *AckWord = 0;
+  if (mSlave == NULL) {
+    return "smp2p-ready";
+  }
+  if ((mMaster == NULL) || (KernelWord (TRUE) != mMaster) || (KernelWord (FALSE) != mSlave)) {
+    return "stop-entry";
+  }
+  if (*mMaster != 0) {
+    return "stop-busy";
+  }
+  if (*mSlave != TB_SMP_READY) {
+    return "stop-state";
+  }
+  *mMaster = BIT0;
+  MemoryFence ();
+  MmioWrite32 (TB_IPCC_SEND_ID, TB_IPCC_SMP2P);
+  for (Wait = 0; Wait < TB_SMP_TIMEOUT_MS; Wait++) {
+    UINT32 Value = *mSlave;
+    if ((Value & TB_SMP_FATAL) != 0) {
+      Error = "stop-fatal";
+      break;
+    }
+    if ((Value & TB_SMP_STOP_ACK) != 0) {
+      // The ADSP DT maps stop-ack to a rising edge on bit 3. SMP2P
+      // dispatches individual bits. The pre-request 0x6 check above
+      // excludes a stale ACK, and fatal always takes precedence.
+      *AckWord = Value;
+      Error = NULL;
+      break;
+    }
+    MicroSecondDelay (1000);
+  }
+  if (KernelWord (TRUE) != mMaster) {
+    return "stop-entry";
+  }
+  Master = *mMaster;
+  *mMaster = Master & ~BIT0;
+  MemoryFence ();
+  MmioWrite32 (TB_IPCC_SEND_ID, TB_IPCC_SMP2P);
+  if (Master != BIT0) {
+    return "stop-busy";
+  }
+  if (KernelWord (FALSE) != mSlave) {
+    return "stop-entry";
+  }
+  if ((*mSlave & TB_SMP_FATAL) != 0) {
+    return "stop-fatal";
+  }
+  return Error;
+}
+
+// Called only after PAS has stopped BOTH images. UniXNU checks item 443
+// before loading its firmware. A retained ready/ack would look like a live
+// remote. Revalidate the same entries and reset only this session's word
+// and four FIFO cursors, never a partition, name, payload or a live peer.
+STATIC
+BOOLEAN
+ClearStoppedLink (UINT32 AckWord)
+{
+  UINTN I;
+  BOOLEAN Ok = FALSE;
+  QcomSmemPartition Part;
+  // Both PAS calls have completed. Only retire extra flags that were
+  // actually present in this session's ACK. A new flag or fatal after
+  // the ACK must leave the peer word and FIFO cursors untouched.
+  if (((AckWord & (TB_SMP_STOP_ACK | TB_SMP_FATAL)) != TB_SMP_STOP_ACK) ||
+      !LockSmem ()) {
+    return FALSE;
+  }
+  if ((qcom_smem_partition (&mSmem, 0, 2, &Part) != QcomSmemOk) ||
+      (Part.offset != mPart.offset) || (Part.size != mPart.size) ||
+      (Part.cacheline != mPart.cacheline) ||
+      (KernelWord (TRUE) != mMaster) || (KernelWord (FALSE) != mSlave) ||
+      (*mMaster != 0) || ((*mSlave & ~(TB_SMP_READY | AckWord)) != 0)) {
+    goto Done;
+  }
+  if (mDesc != NULL) {
+    if ((volatile UINT32 *)SmemItem (478, 32, FALSE) != mDesc) {
+      goto Done;
+    }
+    for (I = 0; I < 4; I++) {
+      if ((mDesc[I] >= TB_GLINK_FIFO_SIZE) || ((mDesc[I] & 7U) != 0)) {
+        goto Done;
+      }
+    }
+    for (I = 0; I < 4; I++) {
+      mDesc[I] = 0;
+    }
+  }
+  *mSlave = 0;
+  MemoryFence ();
+  Ok = (*mSlave == 0) && (*mMaster == 0) &&
+       ((mDesc == NULL) || ((mDesc[0] | mDesc[1] | mDesc[2] | mDesc[3]) == 0));
+Done:
+  UnlockSmem ();
+  return Ok;
+}
+
+STATIC
+BOOLEAN
+FreeMetadata (TB_DSP_IMAGE *Image)
+{
+  if (EFI_ERROR (gDS->SetMemorySpaceAttributes (Image->Metadata, SIZE_64KB, Image->Attributes)) ||
+      EFI_ERROR (gBS->FreePages (Image->Metadata, EFI_SIZE_TO_PAGES (SIZE_64KB)))) {
+    return FALSE;
+  }
+  Image->Metadata = 0;
+  return TRUE;
+}
+
+STATIC
+CONST CHAR8 *
+StopRunningDsp (VOID)
+{
+  TB_RSC_REGS R;
+  CONST CHAR8 *Error;
+  UINT32 AckWord;
+  // A selection may arrive between AUTH_RESET and the first ready signal.
+  // Do not negotiate a new GLINK channel just to shut the DSP down.
+  if (mStage == TbDspWaiting) {
+    UINTN Wait;
+    for (Wait = 0; Wait < TB_SMP_TIMEOUT_MS && !PeerReady (); Wait++) {
+      if (Wait % 200 == 0) {
+        MmioWrite32 (TB_IPCC_SEND_ID, TB_IPCC_SMP2P);
+      }
+      MicroSecondDelay (1000);
+    }
+  }
+  Error = RequestStop (&AckWord);
+  if (Error != NULL) {
+    return Error;
+  }
+  // QcomPkg calls PAS_SHUTDOWN (service 2, command 6) UNLOCK_XPU.
+  if (!TbPilCall (TZ_PIL_UNLOCK_XPU_ID, TZ_PIL_UNLOCK_XPU_ID_PARAM_ID, TB_ADSP_PAS_ID, 0, 0)) {
+    return "pas-adsp";
+  }
+  if (!TbPilCall (TZ_PIL_UNLOCK_XPU_ID, TZ_PIL_UNLOCK_XPU_ID_PARAM_ID, TB_ADSP_DTB_PAS_ID, 0, 0)) {
+    return "pas-dtb";
+  }
+  MemoryFence ();
+  if (mDesc != NULL) {
+    MmioWrite32 (TB_IPCC_RECV_DISABLE, TB_IPCC_ADSP_GLINK);
+    MmioWrite32 (TB_IPCC_RECV_DISABLE, TB_IPCC_SMP2P);
+    MmioWrite32 (TB_IPCC_RECV_CLEAR, TB_IPCC_ADSP_GLINK);
+    MmioWrite32 (TB_IPCC_RECV_CLEAR, TB_IPCC_SMP2P);
+  }
+  if (!ClearStoppedLink (AckWord)) {
+    return "smem";
+  }
+  if (!AdspLoadState (FALSE)) {
+    return "qmp-off";
+  }
+  // Drop the LP0 BCM vote (commit, invalid, 0/0) and the two LPASS
+  // proxy rails. Do not zero the application processor's shared CX/XO.
+  TbRscInitRegs (&R);
+  if (EFI_ERROR (TbRpmhVoteActive (&R, 0x50050U, BIT30)) ||
+      EFI_ERROR (TbRpmhVoteActive (&R, 0x30040U, 0)) ||
+      EFI_ERROR (TbRpmhVoteActive (&R, 0x30030U, 0))) {
+    return "rpmh-off";
+  }
+  if (!FreeMetadata (&mAdsp) || !FreeMetadata (&mDtb)) {
+    return "metadata";
+  }
+  MemoryFence ();
+  return (*mSlave == 0) ? NULL : "smp2p-active";
+}
+
+CONST CHAR8 *
+TbChargeStop (VOID)
+{
+  if (mStage == TbDspReading) {
+    DropDspImage (&mDtb);
+    DropDspImage (&mAdsp);
+  } else if ((mStage == TbDspWaiting) || (mStage == TbDspRunning)) {
+    // There is a single cooperative poller. Detach before asking for STOP.
+    mBatteryChannel = NULL;
+    TbGaugeLinkDown (&mGauge);
+    mStopReason = StopRunningDsp ();
+  }
+  mStage = (mStopReason == NULL) ? TbDspStopped : TbDspUnsafe;
+  return mStopReason;
 }
 
 VOID
 TbChargePoll (UINT32 Now, TB_CHARGE_VIEW *View)
 {
   UINT32 Request[6];
+  if (mStage == TbDspReading) {
+    AdvanceLoad (Now);
+  }
+  if (mStage == TbDspWaiting) {
+    AdvanceLink (Now);
+  } else if ((mStage == TbDspRunning) && (mDesc == NULL) &&
+             (Now - mWaitStart < TB_SMP_TIMEOUT_MS) && (Now - mLastKick >= 200U)) {
+    // An SMEM allocation can briefly contend with the remote. Try again
+    // without ever starting a second PAS session or resetting a live FIFO.
+    mLastKick = Now;
+    if ((KernelWord (FALSE) == mSlave) && (*mSlave == TB_SMP_READY)) {
+      StartLink ();
+    }
+  }
   if ((mBatteryChannel == NULL) || mGlink.broken) {
     TbGaugeLinkDown (&mGauge);
     TbGaugeView (&mGauge, Now, View);

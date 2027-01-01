@@ -62,7 +62,10 @@ typedef struct {
   UINT32    BatteryMv;
   BOOLEAN   BatteryCharging;
   BOOLEAN   BatteryFull;
-  UINT32    BatteryPowerMw;       // USB input power (mW), 0 = unavailable
+  BOOLEAN   BatteryGauge;         // ADC estimates are explicitly marked
+  BOOLEAN   BatteryPd;
+  TB_POWER_SOURCE BatterySource;
+  UINT32    BatteryTenths;
   UINT32    SecondsLeft;          // 0xFFFFFFFF 表示已暂停自动启动
   CHAR16    DefaultLabel[48];
   UINT8     ActivePage;           // 0 = 启动菜单, 1 = 高级工具
@@ -103,6 +106,14 @@ typedef struct {
 //
 // 布局查询（供触摸命中测试复用，保证绘制与点击区域完全一致）
 //
+VOID
+UiRedrawInfoRow (
+  IN CONST TB710FU_UI_SURFACE   *Surface,
+  IN CONST TB710FU_UI_INFO_ROW  *Rows,
+  IN UINTN                      RowCount,
+  IN UINTN                      Index
+  );
+
 VOID
 UiGetCardRect (
   IN  CONST TB710FU_UI_SURFACE  *Surface,
@@ -145,6 +156,9 @@ UiRenderFull (
   IN CONST TB710FU_UI_SURFACE  *Surface,
   IN CONST TB710FU_UI_STATE    *State
   );
+
+VOID UiFormatBattery (OUT CHAR16 *Text, IN CONST TB710FU_UI_STATE *State);
+VOID UiReleaseCharger (VOID);
 
 VOID
 UiRenderCharger (

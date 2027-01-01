@@ -58,7 +58,21 @@ VOID TbGaugeLinkDown (TB_CHARGE_STATE *State);
 BOOLEAN TbGaugeRequest (TB_CHARGE_STATE *State, UINT32 Request[6]);
 VOID TbGaugeReply (TB_CHARGE_STATE *State, CONST UINT8 *Data, UINT32 Length);
 VOID TbGaugeView (CONST TB_CHARGE_STATE *State, UINT32 Now, TB_CHARGE_VIEW *View);
+// A loader can be cancelled up to the first SoC write. Thereafter, only
+// a confirmed stop (or a cold reset) permits OS handoff.
+typedef enum {
+  TbDspIdle,
+  TbDspReading,
+  TbDspUnavailable,
+  TbDspWaiting,
+  TbDspRunning,
+  TbDspUnsafe,
+  TbDspStopped
+} TB_DSP_STAGE;
+
+TB_DSP_STAGE TbChargeStage (VOID);
 BOOLEAN TbChargeStart (VOID);
+CONST CHAR8 *TbChargeStop (VOID);  // NULL on clean handoff, else reset reason
 VOID TbChargePoll (UINT32 Now, TB_CHARGE_VIEW *View);
 
 #endif
