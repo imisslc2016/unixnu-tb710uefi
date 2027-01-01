@@ -208,12 +208,20 @@ ReadDspChunk (TB_DSP_IMAGE *Image)
   return TRUE;
 }
 
+// Preserve the transport result separately from the PAS service status.
+// QCOM_SCM_V2_EBUSY (-12) rejects the call before the service starts.
+// Never re-submit a partially accepted image or somebody else's session.
+STATIC UINT32 mDtbSmc;
+STATIC UINT32 mDtbStatus;
+STATIC UINT32 mDtbBusyRetries;
+
 STATIC
 BOOLEAN
 TbPilCall (UINT32 Command, UINT32 Params, UINT64 Id, UINT64 Arg, UINT64 Size)
 {
   UINT64 Function = 0x42000000U | (Command & 0x00FFFFFFU);
   UINT64 Session = 0;
+  BOOLEAN DtbInit = (Id == TB_ADSP_DTB_PAS_ID) && (Command == TZ_PIL_INIT_ID);
   UINTN Retry;
   for (Retry = 0; Retry < 1024; Retry++) {
     register UINT64 X0 __asm__("x0") = Function, X1 __asm__("x1") = Params;
@@ -223,10 +231,24 @@ TbPilCall (UINT32 Command, UINT32 Params, UINT64 Id, UINT64 Arg, UINT64 Size)
                       : "+r"(X0), "+r"(X1), "+r"(X2), "+r"(X3), "+r"(X4), "+r"(X5), "+r"(X6), "+r"(X7)
                       :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
     if (X0 != 1) {
+      if (DtbInit) {
+        mDtbSmc = (UINT32)X0;
+        mDtbStatus = (X0 == 0) ? (UINT32)X1 : 0;
+        if ((Function != 1) && (Session == 0) && (mDtbBusyRetries < 3) &&
+            ((X0 == (UINT64)(INT64)-12) || (X0 == (UINT32)-12))) {
+          ++mDtbBusyRetries;
+          MicroSecondDelay (30000);
+          continue;
+        }
+      }
       return (X0 == 0) && (X1 == 0);
     }
     Function = 1; // QCOM_SCM_INTERRUPTED
     Session = X6;
+  }
+  if (DtbInit) {
+    mDtbSmc = 1; // Interrupted, resume budget exhausted.
+    mDtbStatus = 0;
   }
   return FALSE;
 }
@@ -736,6 +758,9 @@ TbChargeProgress (VOID)
   P.Link = P.Descriptor && (mStage == TbDspRunning) &&
            (mBatteryChannel != NULL) && mBatteryChannel->up && !mGlink.broken;
   P.Capacity = P.Link && mGauge.LinkCapacity;
+  P.DtbSmc = mDtbSmc;
+  P.DtbStatus = mDtbStatus;
+  P.DtbBusyRetries = mDtbBusyRetries;
   return P;
 }
 

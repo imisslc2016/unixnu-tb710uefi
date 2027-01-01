@@ -25,6 +25,9 @@ typedef struct {
   BOOLEAN Descriptor;
   BOOLEAN Link;
   BOOLEAN Capacity;
+  UINT32  DtbSmc;
+  UINT32  DtbStatus;
+  UINT32  DtbBusyRetries;
 } TB_GAUGE_PROGRESS;
 
 typedef enum {

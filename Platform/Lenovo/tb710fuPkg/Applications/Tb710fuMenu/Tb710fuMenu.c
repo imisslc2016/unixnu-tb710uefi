@@ -136,10 +136,31 @@ MenuSmc4 (
 
 STATIC
 VOID
+StopGaugeForReset (VOID)
+{
+  TB_DSP_STAGE Stage = TbChargeStage ();
+  CONST CHAR8 *Reason;
+  CHAR8 Line[96];
+
+  // Fastboot, fastbootd and manual resets do not pass through PrepareHandoff.
+  // Release only a session this menu owns. Keep a failed start latched and
+  // never arm an OS retry or repeat PAS shutdown on the reset path.
+  if ((Stage != TbDspReading) && (Stage != TbDspWaiting) && (Stage != TbDspRunning)) {
+    return;
+  }
+  Reason = TbChargeStop ();
+  AsciiSPrint (Line, sizeof (Line), "ADSP: reset stage=%u stop=%a\r\n",
+               (UINT32)Stage, Reason == NULL ? "clean" : Reason);
+  SerialPrint (Line);
+}
+
+STATIC
+VOID
 MenuPsciColdReset (
   VOID
   )
 {
+  StopGaugeForReset ();
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
   (VOID)MenuSmc4 (0x84000009ULL, 0, 0, 0, NULL);
 }
@@ -900,6 +921,7 @@ BootToEdl (
   }
 
   ShowToastAndWait (L"EDL 已置位，正在进入 9008", UI_COLOR_OK, 800);
+  StopGaugeForReset ();
   (VOID)MenuSmc4 (0xC4000012ULL, 0x80000000ULL, 1ULL, 0, NULL);
   (VOID)MenuSmc4 (0xC4000012ULL, 0x80000001ULL, 1ULL, 0, NULL);
   MenuPsciColdReset ();
@@ -1390,6 +1412,11 @@ PrepareHandoff (TB_RETURN_STATE Choice)
   if (mGaugeTrace[0] != 0) {
     SerialPrint (mGaugeTrace);
   }
+  if ((Progress.DtbSmc != 0) || (Progress.DtbStatus != 0) || (Progress.DtbBusyRetries != 0)) {
+    AsciiSPrint (Line, sizeof (Line), "PIL: dtb-init smc=%08x status=%08x busy=%u\r\n",
+                 Progress.DtbSmc, Progress.DtbStatus, Progress.DtbBusyRetries);
+    SerialPrint (Line);
+  }
   AsciiSPrint (Line, sizeof (Line), "ADSP: before stop desc=%u link=%u sample=%u\r\n",
                (UINT32)Progress.Descriptor, (UINT32)Progress.Link, (UINT32)Progress.Capacity);
   SerialPrint (Line);
@@ -1502,6 +1529,163 @@ LoadEspAndroidImage (
   return EFI_SUCCESS;
 }
 
+// The resident TB710FU CDC driver owns DMA, endpoint resource numbers and
+// ENDTRANSFER. Its GetControl polls device_event(DISCONNECT), which retires
+// data transfers, clears DCFG.DevAddr and leaves only EP0 enabled. Request
+// that disconnect through the USB2 session override installed by CdcDxe.
+// Never change the Type-C port, charger, PHY clocks, SMMU or DMA buffers.
+#define TB_USB_BASE        0x0A600000U
+#define TB_USB_HS_CTRL     0x0A6F8810U
+#define TB_USB_OVERRIDE    (BIT28 | BIT20)
+#define TB_USB_DCFG        (TB_USB_BASE + 0xC700U)
+#define TB_USB_DCTL        (TB_USB_BASE + 0xC704U)
+#define TB_USB_DEVTEN      (TB_USB_BASE + 0xC708U)
+#define TB_USB_DSTS        (TB_USB_BASE + 0xC70CU)
+#define TB_USB_DALEPENA    (TB_USB_BASE + 0xC720U)
+#define TB_USB_EVENT_COUNT (TB_USB_BASE + 0xC40CU)
+
+STATIC
+BOOLEAN
+UsbCdcCore (VOID)
+{
+  UINT32 Id = MmioRead32 (TB_USB_BASE + 0xC120U) & 0xFFFF0000U;
+  return ((Id == 0x33310000U) || (Id == 0x55330000U) || (Id == 0x33320000U)) &&
+         ((MmioRead32 (TB_USB_BASE + 0xC110U) & 0x3000U) == 0x2000U) &&
+         (MmioRead32 (TB_USB_BASE + 0xC408U) == 0x80001000U);
+}
+
+STATIC
+BOOLEAN
+UsbDataDetached (VOID)
+{
+  return ((MmioRead32 (TB_USB_DCFG) & 0x3F8U) == 0) &&
+         (MmioRead32 (TB_USB_DALEPENA) == 3U);
+}
+
+STATIC
+BOOLEAN
+UsbSessionOverride (UINT32 Bits)
+{
+  UINT32 Old = MmioRead32 (TB_USB_HS_CTRL);
+  MmioWrite32 (TB_USB_HS_CTRL, (Old & ~TB_USB_OVERRIDE) | Bits);
+  MemoryFence ();
+  return (MmioRead32 (TB_USB_HS_CTRL) & TB_USB_OVERRIDE) == Bits;
+}
+
+STATIC
+BOOLEAN
+DisconnectAndroidCdc (VOID)
+{
+  UINTN Poll;
+  UINT32 Flags;
+
+  // Give the last CDC packet a bounded drain. Do not wait for DTR when
+  // the host enumerated a data port but nobody opened the terminal.
+  for (Poll = 0; Poll < 12; Poll++) {
+    if (EFI_ERROR (mSerial->GetControl (mSerial, &Flags))) {
+      return FALSE;
+    }
+    if (((Flags & EFI_SERIAL_OUTPUT_BUFFER_EMPTY) != 0) ||
+        ((Flags & EFI_SERIAL_DATA_SET_READY) == 0)) {
+      break;
+    }
+    MicroSecondDelay (1000);
+  }
+  // Keep SW_SESSVLD_SEL asserted, drive UTMI_OTG_VBUS_VALID low. The
+  // resident poller must be allowed to run at TPL_CALLBACK in this phase.
+  if (!UsbSessionOverride (BIT28)) {
+    return FALSE;
+  }
+  for (Poll = 0; Poll < 200; Poll++) {
+    MicroSecondDelay (1000);
+    if (EFI_ERROR (mSerial->GetControl (mSerial, &Flags))) {
+      break;
+    }
+    if (((Flags & EFI_SERIAL_DATA_SET_READY) == 0) && UsbDataDetached ()) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+STATIC
+CONST CHAR16 *
+QuiesceAndroidUsb (VOID)
+{
+  // Remember an incomplete hardware operation, never a permanent failure.
+  // A subsequent selection must verify the halt again even without SerialIo.
+  STATIC BOOLEAN HaltPending = FALSE;
+  CONST CHAR16 *Failure = L"USB U4 请断开数据线重试";
+  EFI_TPL OldTpl;
+  UINT32 Control;
+  UINT32 Pending;
+  UINTN Poll;
+
+  if (!HaltPending) {
+    if ((mSerial == NULL) || !UsbCdcCore () || UsbDataDetached ()) {
+      return NULL;
+    }
+    if ((mSerial->GetControl == NULL) ||
+        (MmioRead32 (TB_USB_DEVTEN) != 0xA07U) ||
+        ((MmioRead32 (TB_USB_DCTL) & (BIT31 | BIT30)) != BIT31) ||
+        ((MmioRead32 (TB_USB_HS_CTRL) & TB_USB_OVERRIDE) != TB_USB_OVERRIDE)) {
+      return L"USB U1 请断开数据线重试";
+    }
+    if (!DisconnectAndroidCdc ()) {
+      // Still running. Return control to the resident driver and permit a
+      // physical unplug or another menu attempt. Never guess resource IDs.
+      (VOID)UsbSessionOverride (TB_USB_OVERRIDE);
+      return L"USB U2 请断开数据线重试";
+    }
+  }
+
+  OldTpl = gBS->RaiseTPL (TPL_NOTIFY);
+  Control = MmioRead32 (TB_USB_DCTL);
+  if (!UsbCdcCore () || !UsbDataDetached () || ((Control & BIT30) != 0) ||
+      (MmioRead32 (TB_USB_DEVTEN) != (HaltPending ? 0U : 0xA07U)) ||
+      (!HaltPending && (((Control & BIT31) == 0) ||
+                       ((MmioRead32 (TB_USB_HS_CTRL) & TB_USB_OVERRIDE) != BIT28)))) {
+    if (!HaltPending) {
+      (VOID)UsbSessionOverride (TB_USB_OVERRIDE);
+    }
+    gBS->RestoreTPL (OldTpl);
+    return L"USB U3 请断开数据线重试";
+  }
+
+  HaltPending = TRUE;
+  mSerial = NULL;
+  MmioWrite32 (TB_USB_DEVTEN, 0);
+  MmioWrite32 (TB_USB_DCTL, Control & ~BIT31);
+  MemoryFence ();
+  for (Poll = 0; Poll < 2000; Poll++) {
+    Pending = MmioRead32 (TB_USB_EVENT_COUNT) & 0xFFFFU;
+    if (((Pending & 3U) != 0) || (Pending > 4096U)) {
+      Failure = L"USB U5 请断开数据线重启";
+      break;
+    }
+    if (Pending != 0) {
+      MmioWrite32 (TB_USB_EVENT_COUNT, Pending);
+    }
+    if (((MmioRead32 (TB_USB_DSTS) & BIT22) != 0) &&
+        ((MmioRead32 (TB_USB_EVENT_COUNT) & 0xFFFFU) == 0) &&
+        ((MmioRead32 (TB_USB_DCTL) & (BIT31 | BIT30)) == 0)) {
+      // Release only the two CDC overrides, after RUN_STOP is down. The
+      // OS will establish its own session using the actual cable state.
+      if (UsbSessionOverride (0)) {
+        HaltPending = FALSE;
+        Failure = NULL;
+      } else {
+        Failure = L"USB U6 请重试";
+      }
+      break;
+    }
+    MicroSecondDelay (100);
+  }
+  MemoryFence ();
+  gBS->RestoreTPL (OldTpl);
+  return Failure;
+}
+
 /** Request direct Android handoff from the first-stage MenuLauncher in boot_a.
   MENU.EFI runs from ESP-allocated memory; the actual MMU/cache teardown and
   branch into the stock Android kernel must execute from boot_a's identity-mapped
@@ -1515,6 +1699,7 @@ BootAndroidHandoff (
 {
   UINT64  Entry = 0;
   UINT64  Dtb = TB_HANDOFF->Dtb;
+  CONST CHAR16 *UsbError;
 
   if (!TbAndroidRangesValid (Dtb, TB_HANDOFF->DtbBytes, TB_HANDOFF->InitrdStart, TB_HANDOFF->InitrdEnd)) {
     ShowToastAndWait (L"安卓不可用", UI_COLOR_DANGER, 2500);
@@ -1536,6 +1721,12 @@ BootAndroidHandoff (
       "ANDROID: ENTRY=0x%lx DTB=0x%lx BASE=0x%lx INITRD=0x%lx\r\n",
       Entry, Dtb, (UINT64)TB_ANDROID_LOAD_ADDR, TB_HANDOFF->InitrdStart);
     SerialPrint (Msg);
+  }
+  UsbError = QuiesceAndroidUsb ();
+  if (UsbError != NULL) {
+    gBS->FreePages (TB_ANDROID_LOAD_ADDR, EFI_SIZE_TO_PAGES (TB_ANDROID_LOAD_MAX));
+    ShowToastAndWait (UsbError, UI_COLOR_DANGER, 3000);
+    return EFI_DEVICE_ERROR;
   }
   TB_REQUEST->Entry = Entry;
   TB_REQUEST->Dtb   = Dtb;
@@ -1578,6 +1769,7 @@ ExecuteAction (
       MenuPsciColdReset ();
       return EFI_SUCCESS;
     case ACTION_SHUTDOWN:
+      StopGaugeForReset ();
       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
       (VOID)MenuSmc4 (0x84000008ULL, 0, 0, 0, NULL);
       return EFI_SUCCESS;
