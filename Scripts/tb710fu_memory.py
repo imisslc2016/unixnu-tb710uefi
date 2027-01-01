@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import struct
 import tempfile
+import time
 import tomllib
 
 LOW, HIGH = 0x80000000, 0x880000000
@@ -22,6 +23,21 @@ UNSUPPORTED = {'memory-outside', 'outside-unused-pil', 'window-auto', 'payload-d
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def publish_stage(stage, output):
+    """Publish a complete directory. Windows scanners can briefly hold a new EFI file."""
+    delays = iter((0.05, 0.10, 0.20, 0.40, 0.80))
+    while True:
+        require(not output.exists() and not output.is_symlink(), 'use a new output directory')
+        try:
+            stage.rename(output)
+            return
+        except OSError as exc:
+            delay = next(delays, None)
+            if delay is None or getattr(exc, 'winerror', None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
 
 
 def chosen(blob):
@@ -136,5 +152,5 @@ if __name__ == '__main__':
         (stage/'Payloads').mkdir(parents=True)
         (stage/'Payloads/kernel.macho.adt').write_bytes(tree)
         (stage/'unixnu.toml').write_bytes(cfg)
-        stage.rename(args.output)
+        publish_stage(stage, args.output)
     print(json.dumps(report,indent=2))

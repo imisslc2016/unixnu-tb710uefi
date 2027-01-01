@@ -12,7 +12,7 @@ import struct
 import tempfile
 import tomllib
 
-from tb710fu_memory import prepare_pair, require
+from tb710fu_memory import prepare_pair, publish_stage, require
 
 MENU = Path('EFI/TB710FU/MENU.EFI')
 APP = MENU.with_name('TBMEM.EFI')
@@ -73,7 +73,7 @@ def stage(source, firmware, output):
             dest.write_bytes(blob)
             require(dest.read_bytes()==blob,'output verification failed')
         (folder/'receipt.json').write_text(json.dumps(meta,indent=2)+'\n',encoding='utf8')
-        folder.rename(output)
+        publish_stage(folder, output)
     return meta
 
 

@@ -16,7 +16,7 @@ import tomllib
 import zlib
 
 from check_profile import check, require
-from tb710fu_memory import prepare_pair
+from tb710fu_memory import prepare_pair, publish_stage
 
 PAGE = 4096
 SHIM = "f7ee5e091c70ece86710bcc99256974a66b41134b5b07d77ceea2cfa9f758d16"
@@ -176,7 +176,7 @@ def prepare(firmware, boot, output, *, unixnu=None, kernel_result=None, grub=Non
             dest.write_bytes(data)
             require(dest.read_bytes() == data, "failed ESP readback for " + name)
         (stage / "manifest.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
-        stage.rename(output)
+        publish_stage(stage, output)
     return report
 
 
