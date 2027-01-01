@@ -2,7 +2,7 @@
 
 联想小新 Pad Pro GT（TB710FU，SM8650Q-AB）的单槽双系统固件。**保留原厂 Android，编译时在 macOS 和 Linux 中二选一。** 开机时，用户可以在 Android 和编入固件的另一套系统之间选择。切换系统不需要切换 A/B 槽。
 
-[编译固件](#编译固件) · [自行划分分区](docs/ESP_PARTITIONING.md) · [macOS 动态内存](docs/MACOS_MEMORY.md) · [准备启动文件](#准备启动文件) · [启动与充电](docs/MENU_CONFIG.md) · [启动目标和维护命令](docs/BOOT_TARGETS.md)
+[当前状态](#当前状态) · [编译固件](#编译固件) · [自行划分分区](docs/ESP_PARTITIONING.md) · [macOS 动态内存](docs/MACOS_MEMORY.md) · [准备启动文件](#准备启动文件) · [启动与充电](docs/MENU_CONFIG.md) · [启动目标和维护命令](docs/BOOT_TARGETS.md)
 
 ## 选择系统和内存
 
@@ -18,6 +18,12 @@
 - **Linux** 从同一 ESP 启动 ARM64 GRUB。Linux 内核、initrd、设备树及根文件系统的位置由 GRUB 和发行版配置决定。
 
 `TB710FU_RAM_GIB` 指平板的物理内存容量。早期固件使用对应容量的内存表，因此两种系统选择和两种容量共形成四种组合。**每台设备只选一套**。驻留固件和菜单会核对系统及内存标识，切换组合时两者须匹配。仅复制另一套系统的文件不会增加第三个启动项。
+
+## 当前状态
+
+- **macOS**　12 GiB 设备已使用原有 A 槽固件和更新后的 ESP 启动。16 KiB 页、32 MiB 加载对齐，实测可用内存约 10.77 GiB。每次启动按实际空闲区间计算。Metal 短任务偶有耗时波动，仍在观察。详见[内存交接与实测记录](docs/MACOS_MEMORY.md)。
+- **Android**　选择 Android 时直接交接原厂内核，跳过 `TBMEM.EFI`。12 GiB 设备已进入 Android 17 并解锁。另有两次在开机动画前黑屏，接线和复位方式的影响待复核。
+- **构建验证**　两种系统组合各有 8 GiB、12 GiB 两个版本，均通过编译和离线打包。8 GiB 的动态映射和本次 Linux 构建尚待实机验证。
 
 ## 编译固件
 
@@ -119,7 +125,7 @@ ESP/
 
 [菜单与充电细节](docs/MENU_CONFIG.md) · [ADC5 采样](docs/PMIC_ADC.md) · [A 槽试启动与维护](docs/BOOT_TARGETS.md)
 
-## 验证范围与来源
+## 历史验证与来源
 
 12 GiB、原厂 .470 的集成版曾验证 Android 交接、macOS 启动、关机插线、PD 和功率显示、双路背光熄灭与唤醒、冷复位后暂停菜单。历史 8 GiB 的 Android + Linux 和关机 PD 实测见 [#8](https://github.com/limingerf/unixnu-tb710uefi/pull/8)。这些记录对应各自版本。当前四种构建的离线检查不覆盖所有设备的实机启动、拔线关机或充电峰值。
 
