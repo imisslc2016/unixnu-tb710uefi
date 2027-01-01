@@ -47,6 +47,12 @@ python -B Scripts/tests/run_memory.py --edk /path/to/Mu_Basecore --driver /path/
 
 上机对照需要实际读出 `hw.memsize`、`hw.memsize_usable`、`vm.pages_excluded` 和 `/chosen` 中两张表。还需分别进入 Android 和 macOS，确认音频、GPU、触控与睡眠恢复。主机回放不测量运行性能或实际接收的页数。
 
+## 12 GiB 实机观察
+
+在同一台 12 GiB 设备上保留原有 A 槽固件，只更新 ESP。XNU 页大小为 16 KiB，内核加载对齐为 32 MiB。修正 DXE 缓存属性筛选后，低位表增加 7 段，共 1,205.75 MiB。`hw.memsize_usable` 从 9.592 GiB 增至 10.769 GiB，`vm.pages_excluded` 保持 10,369 页。每次交接都重新计算可用区间，其他设备的结果可能不同。8 GiB 仅完成编译与离线验证。
+
+测试中偶尔出现 Metal 短任务耗时变长。同一内核、同一份扩容后的内存映射下，两次启动均使用电池，在解锁桌面各测 72 组，每组三次 1 MiB 填充，合计耗时中位数分别为 1.42 ms 和 2.08 ms。独立分段计时显示差异主要出现在等待命令完成阶段。现阶段没有足够证据将其归因于内存分配，暂不作此判断，后续继续观察。
+
 ## 参考
 
 - [同型号的 8 GiB 物理区间与硬件预留](https://github.com/limingerf/UniXNU-tb710fu/blob/7103b17d/docs/MEMORY_MAP_8GB.md)
