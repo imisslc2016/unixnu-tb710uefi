@@ -103,9 +103,20 @@ jobs:
         run: |
           set -euo pipefail
           git -C DarwinBoot apply --verbose "$PWD/unixnu-tb710uefi/Patches/0002-darwinboot-lzma-kernel.patch"
+          git -C DarwinBoot apply --verbose "$PWD/unixnu-tb710uefi/Patches/0007-darwinboot-tb710fu-memory.patch"
           git -C UniXNU apply --verbose "$PWD/unixnu-tb710uefi/Patches/0006-unixnu-selected-xnu.patch"
+          git -C UniXNU apply --verbose "$PWD/unixnu-tb710uefi/Patches/0008-unixnu-private-loader.patch"
           cp -a DarwinBoot/DarwinBootPkg Mu-Silicium/DarwinBootPkg
           cp -a UniXNU/package/UniXNUPkg Mu-Silicium/UniXNUPkg
+
+      - name: Test macOS memory handoff and Android dispatch (8 and 12 GiB)
+        if: inputs.os == 'macos'
+        run: |
+          set -euo pipefail
+          python3 -B unixnu-tb710uefi/Scripts/tests/run_memory.py \
+            --edk Mu-Silicium/Mu_Basecore \
+            --driver Mu-Silicium/DarwinBootPkg/Driver \
+            --unixnu Mu-Silicium/UniXNUPkg
 
       - name: Build BaseTools
         run: |

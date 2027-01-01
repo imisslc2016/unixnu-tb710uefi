@@ -5,14 +5,16 @@
 | 条件 | 菜单行为 |
 | --- | --- |
 | Linux 版 | 默认指向 `\EFI\BOOT\BOOTAA64.EFI`，缺少 GRUB 时不倒计时 |
-| macOS 版 | 默认指向 `\EFI\UniXNU\unixnu.toml` 的 XNU 条目。没有 GRUB 回退 |
+| macOS 版 | 通过 `TBMEM.EFI` 启动 `\EFI\UniXNU\unixnu.toml` 的默认 XNU 条目。没有 GRUB 回退 |
 | Android | 两版均使用 `\EFI\TB710FU\ANDROID.IMG` 和 ABL 交接的 DTB、initrd |
 | 所选系统返回或文件不可用 | 保持菜单，允许选择其他可用操作 |
 | 关机充电 | 在菜单里单独显示充电倒计时，不自动启动系统 |
 
 ## macOS 的 unixnu.toml
 
-保留本机实际配置。`[boot]` 须有明确的 `default`，例如 `default = "xnu"`。对应 `[[entry]]` 的 `id` 必须匹配，`type = "xnu"`，允许启动，且省略 `confirm` 字段。使用 `path = "Payloads/kernel.macho"` 和 `initrd = "Payloads/scratch-data.img"`。`args` 是本机完整的 ASCII 内核命令行，连终止符上限 1024 字节。打包工具会拒绝带有 `data-reset` 的配置。请按[本机 Data 布局](ESP_PARTITIONING.md#已有-unixnu-时如何保留-data)核对参数。
+保留本机实际配置。`[boot]` 须有明确的 `default`，例如 `default = "xnu"`。对应 `[[entry]]` 的 `id` 必须匹配，`type = "xnu"`，允许启动，且省略 `confirm` 字段。使用 `path = "Payloads/kernel.macho"` 和 `initrd = "Payloads/scratch-data.img"`。`args` 是本机完整的 ASCII 内核命令行，配置解析器连终止符上限为 1,024 字节。打包工具会拒绝带有 `data-reset` 的配置。请按[本机 Data 布局](ESP_PARTITIONING.md#已有-unixnu-时如何保留-data)核对参数。
+
+动态内存交接要求最终参数少于 1,020 字节。打包时自动补齐各一份 `outside-bs=0` 和 `outside-splash-tail=0`。超过预算时只尝试移除 `serial=3` 和 `debug=0x14e`，仍超长则停止打包。可在 `manifest.json` 的 `memory_args` 或更新回执的 `arguments` 核对变化。菜单只在启动 macOS 时运行 [TBMEM.EFI](MACOS_MEMORY.md)，文件缺失时仍可选择 Android。
 
 `timeout` 为零或负数时保持菜单，正数限制在 3 到 3600 秒。配置解析、默认项或文件检查失败时停止自动启动。`[kits] autoload = false` 适合单一的 TB710FU 引导目录。Linux 版不读取这些设置。
 

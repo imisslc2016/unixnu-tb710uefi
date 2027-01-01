@@ -98,7 +98,8 @@ Tb710fuTargetReady (EFI_HANDLE Volume, INTN *Timeout OPTIONAL)
       ((Loader->Revision != UNIXNU_LOADER_REVISION_1) && (Loader->Revision != UNIXNU_LOADER_REVISION))) {
     return FALSE;
   }
-  if (EFI_ERROR (UniXNUCheckXnu (Volume, Timeout))) {
+  if (!Tb710fuPayloadPresent (Volume, TB_MEMORY_PATH) ||
+      EFI_ERROR (UniXNUCheckXnu (Volume, Timeout))) {
     return FALSE;
   }
 #endif
@@ -112,11 +113,13 @@ Tb710fuStartTarget (EFI_HANDLE Volume)
   if (!Tb710fuTargetReady (Volume, NULL)) {
     return EFI_NOT_FOUND;
   }
-#if TB710FU_MACOS
-  Status = UniXNUStartXnu (gImageHandle, Volume);
-#else
   EFI_HANDLE Image = NULL;
+#if TB710FU_MACOS
+  // Only a macOS selection starts the private loader on this ESP.
+  EFI_DEVICE_PATH_PROTOCOL *Dp = FileDevicePath (Volume, TB_MEMORY_PATH);
+#else
   EFI_DEVICE_PATH_PROTOCOL *Dp = FileDevicePath (Volume, TB_TARGET_PATH);
+#endif
   if (Dp == NULL) {
     return EFI_OUT_OF_RESOURCES;
   }
@@ -125,7 +128,6 @@ Tb710fuStartTarget (EFI_HANDLE Volume)
   if (!EFI_ERROR (Status)) {
     Status = gBS->StartImage (Image, NULL, NULL);
   }
-#endif
   // The selected OS has returned control. Keep the menu running even on
   // EFI_SUCCESS, otherwise the ESP launcher could choose another target.
   return EFI_ERROR (Status) ? Status : EFI_ABORTED;

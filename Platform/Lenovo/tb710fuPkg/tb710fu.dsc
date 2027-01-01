@@ -85,6 +85,7 @@
   MemoryMapLib|tb710fuPkg/Library/MemoryMapLib/MemoryMapLib.inf
   ConfigurationMapLib|tb710fuPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf
 !if $(TB710FU_MACOS) == 1
+  Tb710fuMemoryLib|tb710fuPkg/Library/Tb710fuMemoryLib/Tb710fuMemoryLib.inf
   UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf
 !endif
   FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
@@ -97,6 +98,12 @@
 [Components]
 !if $(TB710FU_MACOS) == 1
   DarwinBootPkg/Driver/DarwinBoot.inf {
+    <LibraryClasses>
+      NULL|MdeModulePkg/Library/LzmaCustomDecompressLib/LzmaCustomDecompressLib.inf
+      ExtractGuidedSectionLib|MdePkg/Library/DxeExtractGuidedSectionLib/DxeExtractGuidedSectionLib.inf
+  }
+  # Standalone ESP application. Never add this component to the firmware FV.
+  DarwinBootPkg/Driver/TbMemoryBoot.inf {
     <LibraryClasses>
       NULL|MdeModulePkg/Library/LzmaCustomDecompressLib/LzmaCustomDecompressLib.inf
       ExtractGuidedSectionLib|MdePkg/Library/DxeExtractGuidedSectionLib/DxeExtractGuidedSectionLib.inf

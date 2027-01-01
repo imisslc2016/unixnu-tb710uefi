@@ -9,6 +9,7 @@
 #define TB_TARGET_LABEL  L"macOS"
 #define TB_TARGET_NAME   "macos"
 #define TB_TARGET_PATH   L"\\EFI\\UniXNU\\unixnu.toml"
+#define TB_MEMORY_PATH   L"\\EFI\\TB710FU\\TBMEM.EFI"
 #else
 #define TB_TARGET_LABEL  L"Linux"
 #define TB_TARGET_NAME   "linux"

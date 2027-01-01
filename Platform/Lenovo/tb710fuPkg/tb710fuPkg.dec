@@ -24,6 +24,7 @@
   Include
 
 [LibraryClasses]
+  Tb710fuMemoryLib|Include/Library/Tb710fuMemoryLib.h
   ##  @libraryclass  TB710FU SPMI 仲裁器观测者读传输
   #   提供 SPMI v7 仲裁器 APID 发现与 PMIC 寄存器只读访问。
   Tb710fuPmicLib|Include/Library/Tb710fuPmicLib.h

@@ -2,7 +2,7 @@
 
 联想小新 Pad Pro GT（TB710FU，SM8650Q-AB）的单槽双系统固件。**保留原厂 Android，编译时在 macOS 和 Linux 中二选一。** 开机时，用户可以在 Android 和编入固件的另一套系统之间选择。切换系统不需要切换 A/B 槽。
 
-[编译固件](#编译固件) · [自行划分分区](docs/ESP_PARTITIONING.md) · [准备启动文件](#准备启动文件) · [启动与充电](docs/MENU_CONFIG.md) · [启动目标和维护命令](docs/BOOT_TARGETS.md)
+[编译固件](#编译固件) · [自行划分分区](docs/ESP_PARTITIONING.md) · [macOS 动态内存](docs/MACOS_MEMORY.md) · [准备启动文件](#准备启动文件) · [启动与充电](docs/MENU_CONFIG.md) · [启动目标和维护命令](docs/BOOT_TARGETS.md)
 
 ## 选择系统和内存
 
@@ -14,7 +14,7 @@
 | Android + Linux | `TB710FU_OS=linux` | `linux-esp-8gb` | `linux-esp-12gb` |
 
 - **Android** 使用与本机 `vendor_boot_a`、`init_boot_a`、`dtbo_a` 匹配的原厂内核。菜单选择 Android 后由驻留固件完成交接。
-- **macOS** 使用同一 ESP 上的 UniXNU 配置和 DarwinBoot，支持 16 KiB 页、32 MiB 加载对齐及 LZMA 预链接内核。
+- **macOS** 通过同一 ESP 上的 `TBMEM.EFI` 读取 UniXNU 配置，按本次启动的可用范围筛选内存，再由 DarwinBoot 加载内核。支持 16 KiB 页、32 MiB 加载对齐及 LZMA 预链接内核。
 - **Linux** 从同一 ESP 启动 ARM64 GRUB。Linux 内核、initrd、设备树及根文件系统的位置由 GRUB 和发行版配置决定。
 
 `TB710FU_RAM_GIB` 指平板的物理内存容量。早期固件使用对应容量的内存表，因此两种系统选择和两种容量共形成四种组合。**每台设备只选一套**。驻留固件和菜单会核对系统及内存标识，切换组合时两者须匹配。仅复制另一套系统的文件不会增加第三个启动项。
@@ -35,9 +35,13 @@ TB710FU_OS=linux TB710FU_RAM_GIB=8  bash Scripts/build.sh
 TB710FU_OS=linux TB710FU_RAM_GIB=12 bash Scripts/build.sh
 ```
 
-构建基座为 [uefi-sheng](https://github.com/UniXNU/uefi-sheng/tree/66421cb7bb5694843aec8de1ca3d1de4c20cca38) 及其子模块。先在 Mu_Basecore 应用基座的 `Resources/MuPatches/Gic-Spurious.patch`，构建 BaseTools 并准备 Conf。仅 macOS 需要 [DarwinBoot](https://github.com/UniXNU/DarwinBoot/tree/65b337aa6589121f6cea8305eef38aaa5d839146) 和 [UniXNU](https://github.com/UniXNU/UniXNU/tree/0c1bac3d51a3009dca1708b15a5198f4b43d057a)，分别应用 [0002](Patches/0002-darwinboot-lzma-kernel.patch) 和 [0006](Patches/0006-unixnu-selected-xnu.patch)，再将 `DarwinBootPkg` 和 `UniXNUPkg` 放入 `MU_ROOT`。
+构建基座为 [uefi-sheng](https://github.com/UniXNU/uefi-sheng/tree/66421cb7bb5694843aec8de1ca3d1de4c20cca38) 及其子模块。先在 Mu_Basecore 应用基座的 `Resources/MuPatches/Gic-Spurious.patch`，构建 BaseTools 并准备 Conf。仅 macOS 需要 [DarwinBoot](https://github.com/UniXNU/DarwinBoot/tree/65b337aa6589121f6cea8305eef38aaa5d839146) 和 [UniXNU](https://github.com/UniXNU/UniXNU/tree/0c1bac3d51a3009dca1708b15a5198f4b43d057a)。先给 DarwinBoot 依次应用 [0002](Patches/0002-darwinboot-lzma-kernel.patch)、[0007](Patches/0007-darwinboot-tb710fu-memory.patch)，再给 UniXNU 依次应用 [0006](Patches/0006-unixnu-selected-xnu.patch)、[0008](Patches/0008-unixnu-private-loader.patch)。将 `DarwinBootPkg` 和 `UniXNUPkg` 放入 `MU_ROOT`。
 
-在 `Artifacts/<系统>-esp-<内存>gb/` 中取出同一次构建的 `SILICIUM_UEFI.fd`、`BootShim.bin`、`MENU.EFI` 和 `profile.json`。[产物检查](Scripts/check_profile.py)会核对内存表、驱动、系统入口和关机充电组件。仓库根下原有的 `Artifacts/SILICIUM_UEFI.fd` 与 `Artifacts/12gb/` 是旧构建。
+在 `Artifacts/<系统>-esp-<内存>gb/` 中取出同一次构建的 `SILICIUM_UEFI.fd`、`BootShim.bin`、`MENU.EFI` 和 `profile.json`。macOS 版还要取出同次构建的 `TBMEM.EFI`。[产物检查](Scripts/check_profile.py)会核对内存表、驱动、系统入口和关机充电组件。仓库根下原有的 `Artifacts/SILICIUM_UEFI.fd` 与 `Artifacts/12gb/` 是旧构建。
+
+### 已有 macOS ESP 时如何更新
+
+已有匹配的 A 槽固件和 16 KiB 预链接环境时，可按[四文件更新步骤](docs/MACOS_MEMORY.md)从原 ESP 的副本生成增量。更新保留原厂 Android、充电文件和已有分区，无需重写 `boot_a`。两种容量共用动态筛选逻辑，仍须保留本机的早期内存表、菜单规格和 Apple 设备树。校验失败时，在退出 EFI 启动服务前返回菜单。
 
 ## 自行划分分区
 
@@ -87,6 +91,7 @@ ESP/
 └── EFI/
     ├── TB710FU/
     │   ├── MENU.EFI                  两版共有
+    │   ├── TBMEM.EFI                 仅 macOS，动态内存交接
     │   ├── ANDROID.IMG               原厂 Image，不含 Android boot 头
     │   ├── ADSP.MBN                  关机 PD 充电
     │   ├── ADSP_DTB.MBN              与 ADSP.MBN 配套
@@ -103,7 +108,7 @@ ESP/
             └── scratch-data.img
 ```
 
-将 `ESP/` 的内容放到分区根目录，使菜单路径为 `/EFI/TB710FU/MENU.EFI`。Linux 版还需自行准备 GRUB 所引用的配置和系统文件。macOS 版需核对 [XNU 默认项和启动参数](docs/MENU_CONFIG.md#macos-的-unixnutoml)。不使用关机充电时可同时省略两个 ADSP 参数，此时不会打包充电固件和返回记录。合并到已有 ESP 时，旧文件仍会保留。
+将 `ESP/` 的内容放到分区根目录，使菜单路径为 `/EFI/TB710FU/MENU.EFI`。Linux 版还需自行准备 GRUB 所引用的配置和系统文件。macOS 版会按本机容量调整 Apple 设备树，并在 `manifest.json` 的 `memory_args` 中列出启动参数变化。请核对 [XNU 默认项和启动参数](docs/MENU_CONFIG.md#macos-的-unixnutoml)。不使用关机充电时可同时省略两个 ADSP 参数，此时不会打包充电固件和返回记录。合并到已有 ESP 时，旧文件仍会保留。
 
 ## 关机充电与返回菜单
 

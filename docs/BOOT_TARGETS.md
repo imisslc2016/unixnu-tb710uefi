@@ -3,7 +3,7 @@
 ABL 载入 `boot_a` 后，Mu BootShim 将 3 MiB 固件送到 `0xA7100000`，保留 `x0` 的设备树指针。驻留加载器只接受内置 UFS LUN0 的 GPT EFI 系统分区。外置菜单与固件的系统和内存规格应一致。
 
 - **Android** 使用原厂 Image。固件记录本次 ABL 提供的 DTB 和 initrd 范围。菜单在 `0x90000000` 预留 36 MiB，检查文件长度、ARM64 魔数和入口指令。驻留加载器再次检查地址、边界与 CRC，结束 UEFI 启动服务，清理缓存并跳到 `0x90000004`。支持上游 0x21FBA00 字节和 ZUXOS 470 0x21C9A00 字节两种已知文件布局。部署仍需核对本机的匹配备份。
-- **macOS** 由 UniXNU 读取同一分区的默认 XNU 条目并调用 DarwinBoot。新载体支持 32 MiB 映射对齐。不能把 16 KiB 内核直接放回旧 2 MiB 对齐载体。
+- **macOS** 由菜单启动同一 ESP 中的 `TBMEM.EFI`。它核对本次 ABL 提供的内存范围，通过私有 DarwinBoot 回调加载预链接内核。见[动态内存交接](MACOS_MEMORY.md)。16 KiB 内核保持 32 MiB 映射对齐。
 - **Linux** 通过同一分区的 ARM64 GRUB 启动。仅此构建在找不到菜单时尝试 `BOOTAA64.EFI`。
 
 ## 试启动与确认

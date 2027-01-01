@@ -32,6 +32,10 @@ if [ "$MACOS" = 1 ] && { [ -z "$DARWINBOOT_C" ] || ! grep -q 'ExpandLzmaKernel (
   echo "macOS requires DarwinBoot with the board LZMA patch" >&2
   exit 1
 fi
+if [ "$MACOS" = 1 ] && [ ! -f "$(dirname "$DARWINBOOT_C")/TbMemoryBoot.inf" ]; then
+  echo "macOS requires DarwinBoot 0002 + 0007 and UniXNU 0006 + 0008" >&2
+  exit 1
+fi
 if [ "$MACOS" = 1 ] && ! grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+BLOCK_SIZE[[:space:]]+SIZE_32MB' "$DARWINBOOT_C"; then
   echo "DarwinBootPkg 过旧（$DARWINBOOT_C）：需要 UniXNU/DarwinBoot 65b337aa 或更新版本（BLOCK_SIZE = SIZE_32MB）；旧版 2 MiB 对齐会导致 16 KiB 页内核在交接后黑屏" >&2
   exit 1
@@ -69,8 +73,13 @@ python3 Mu_Basecore/BaseTools/Source/Python/build/build.py \
 BUILD="$MU_ROOT/Build/$PKG/${BUILD_TYPE}_CLANGPDB"
 FD="$BUILD/FV/SILICIUM_UEFI.fd"
 EFI="$BUILD/AARCH64/$MENU.efi"
+EXTRA=()
+if [ "$MACOS" = 1 ]; then
+  TBMEM="$BUILD/AARCH64/TbMemoryBoot.efi"
+  EXTRA+=(--memory "$TBMEM")
+fi
 REPORT=$(python3 -B "$REPO_ROOT/Scripts/check_profile.py" --os "$OS" \
-  --ram "$RAM_GIB" --fd "$FD" --menu "$EFI")
+  --ram "$RAM_GIB" --fd "$FD" --menu "$EFI" "${EXTRA[@]}")
 mkdir -p "$DEST"
 "$LLVM_BIN/clang" -target aarch64-none-elf -c "$MU_ROOT/BootShim/BootShim.S" \
   -DREQUIRES_KERNEL_HEADER=1 -DFD_BASE=0xA7100000 -DFD_SIZE=0x300000 -o "$BUILD/BootShim.o"
@@ -79,6 +88,10 @@ printf '%s  %s\n' f7ee5e091c70ece86710bcc99256974a66b41134b5b07d77ceea2cfa9f758d
 printf '%s\n' "$REPORT" | tee "$DEST/profile.json"
 cp "$FD" "$DEST/SILICIUM_UEFI.fd"
 cp "$EFI" "$DEST/MENU.EFI"
+if [ "$MACOS" = 1 ]; then
+  cp "$TBMEM" "$DEST/TBMEM.EFI"
+  (cd "$DEST" && sha256sum TBMEM.EFI > TBMEM.EFI.sha256)
+fi
 (cd "$DEST" && sha256sum MENU.EFI > MENU.EFI.sha256)
 (cd "$DEST" && sha256sum SILICIUM_UEFI.fd > SILICIUM_UEFI.fd.sha256)
 cat "$DEST/SILICIUM_UEFI.fd.sha256"

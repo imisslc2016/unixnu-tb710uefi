@@ -68,7 +68,19 @@ def wide(s):
     return s.encode("utf-16le") + b"\0\0"
 
 
-def check(fd, menu, ram, os):
+def check_memory(image):
+    require(len(image) >= 64 and image[:2] == b"MZ", "missing TBMEM.EFI")
+    off, = struct.unpack_from("<I", image, 60)
+    require(off + 94 <= len(image) and image[off:off+6] == b"PE\0\0\x64\xaa" and
+            struct.unpack_from("<H", image, off+92)[0] == 10, "expected AArch64 TBMEM application")
+    require(all(k in image for k in (b"ddr-regions\0", b"darwinboot-memory-outside-kept\0",
+                                    b"outside-splash-tail=", "TB710FU-MEM1".encode("utf-16le"))),
+            "missing private DarwinBoot memory policy")
+    require(wide(r"\EFI\TB710FU\ANDROID.IMG") not in image, "unexpected Android route in TBMEM")
+    return hashlib.sha256(image).hexdigest()
+
+
+def check(fd, menu, ram, os, memory=None):
     mac = os == "macos"
     BootProfile(os, ram)
     mem = ram_profile.verify_maps(fd, PKG / "Library/MemoryMapLib/MemoryMapLib.c", ram)
@@ -92,13 +104,18 @@ def check(fd, menu, ram, os):
             b"PMIC_RTR_ADSP_APPS" in menu, "missing off-mode charging or menu return")
     require((wide("macOS") in menu) == mac and (wide("Linux") in menu) != mac, "wrong menu OS")
     require((wide(r"\EFI\BOOT\BOOTAA64.EFI") in menu) != mac and
-            (b"TB710FU: starting macOS via DarwinBoot" in menu) == mac, "wrong OS dispatch")
+            (wide(r"\EFI\TB710FU\TBMEM.EFI") in menu) == mac, "wrong OS dispatch")
+    require("db14f714-a256-463d-b078-69559a5929d7" not in contents, "TBMEM must stay on ESP")
+    require((memory is not None) == mac, "only macOS requires TBMEM.EFI")
     if mac:
         require(wide(r"\EFI\UniXNU\unixnu.toml") in menu and
                 "DARWINBOOT: LZMA kernel".encode("utf-16le") in contents[DARWIN], "XNU loader incomplete")
-    return dict(os=os, layout="esp", memory=mem, fv_bytes=len(fv), modules=len(contents),
-                fd_sha256=hashlib.sha256(fd).hexdigest(), menu_sha256=hashlib.sha256(menu).hexdigest(),
-                hardware_tested=False)
+    report = dict(os=os, layout="esp", memory=mem, fv_bytes=len(fv), modules=len(contents),
+                  fd_sha256=hashlib.sha256(fd).hexdigest(), menu_sha256=hashlib.sha256(menu).hexdigest(),
+                  hardware_tested=False)
+    if mac:
+        report["tbmem_sha256"] = check_memory(memory)
+    return report
 
 
 if __name__ == "__main__":
@@ -107,5 +124,7 @@ if __name__ == "__main__":
     cli.add_argument("--ram", type=int, required=True)
     cli.add_argument("--fd", type=Path, required=True)
     cli.add_argument("--menu", type=Path, required=True)
+    cli.add_argument("--memory", type=Path)
     args = cli.parse_args()
-    print(json.dumps(check(args.fd.read_bytes(), args.menu.read_bytes(), args.ram, args.os)))
+    print(json.dumps(check(args.fd.read_bytes(), args.menu.read_bytes(), args.ram, args.os,
+                           args.memory.read_bytes() if args.memory else None)))

@@ -16,6 +16,7 @@ import tomllib
 import zlib
 
 from check_profile import check, require
+from tb710fu_memory import prepare_pair
 
 PAGE = 4096
 SHIM = "f7ee5e091c70ece86710bcc99256974a66b41134b5b07d77ceea2cfa9f758d16"
@@ -140,7 +141,8 @@ def prepare(firmware, boot, output, *, unixnu=None, kernel_result=None, grub=Non
     fd = (firmware / "SILICIUM_UEFI.fd").read_bytes()
     menu = (firmware / "MENU.EFI").read_bytes()
     shim = (firmware / "BootShim.bin").read_bytes()
-    require(check(fd, menu, ram, system) == manifest, "mismatched FD / menu / profile")
+    memory = (firmware / "TBMEM.EFI").read_bytes() if system == "macos" else None
+    require(check(fd, menu, ram, system, memory) == manifest, "mismatched FD / menu / memory / profile")
     stock = boot.read_bytes()
     header, android = stock_inputs(stock)
     image = boot_image(header, shim, fd)
@@ -149,12 +151,18 @@ def prepare(firmware, boot, output, *, unixnu=None, kernel_result=None, grub=Non
     if system == "macos":
         require(unixnu and kernel_result and not grub, "macOS needs --unixnu and --kernel-result only")
         files.update(macos_files(unixnu, kernel_result))
+        adt = "EFI/UniXNU/Payloads/kernel.macho.adt"
+        cfg = "EFI/UniXNU/unixnu.toml"
+        files[adt], files[cfg], policy = prepare_pair(files[adt], files[cfg], ram)
+        files["EFI/TB710FU/TBMEM.EFI"] = memory
     else:
         require(grub and not unixnu and not kernel_result, "Linux needs --grub only")
         files.update(linux_files(grub))
     report = dict(profile=manifest, stock_boot_sha256=sha(stock), shim_sha256=sha(shim),
                   boot_unsigned_sha256=sha(image), signed=False, hardware_tested=False,
                   files={name: dict(bytes=len(data), sha256=sha(data)) for name, data in files.items()})
+    if system == "macos":
+        report["memory_args"] = policy["arguments"]
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "stage"

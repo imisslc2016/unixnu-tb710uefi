@@ -1,0 +1,223 @@
+Subject: [PATCH] DarwinBoot: add a private TB710FU ESP memory loader
+
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -21,6 +21,12 @@
+ #include "WindowSize.h"
+ #include "MemoryWindow.h"
+ #include "LoaderInputs.h"
++#ifdef TB_MEMORY_APP
++#include <Library/Tb710fuMemoryLib.h>
++#include <Library/UniXNULib.h>
++#include <Tb710fuAndroidHandoff.h>
++STATIC TB_MEMORY_PLAN mPlan;
++#endif
+
+ #define WINDOW_SIZE  SIZE_256MB
+ // Align the physical kernel load base to 32 MiB (ARM_TT_L2_SIZE for 16 KiB pages,
+@@ -598,6 +604,13 @@
+   for (Attempt = 0; Attempt < 16; Attempt++) {
+     *Size = *Capacity;
+     Status = gBS->GetMemoryMap (Size, *Map, Key, Stride, &Version);
++#ifdef TB_MEMORY_APP
++    // Only the preflight read in UefiMain uses the unfiltered map.
++    if (!EFI_ERROR (Status) && (mPlan.Count != 0) &&
++        !TbMemoryFilter (&mPlan, *Map, *Capacity, Size, *Stride)) {
++      return EFI_COMPROMISED_DATA;
++    }
++#endif
+     if (Status != EFI_BUFFER_TOO_SMALL) { return Status; }
+     if (*Map != NULL) { FreePool (*Map); }
+     *Capacity = *Size + 256 * sizeof (EFI_MEMORY_DESCRIPTOR);
+@@ -1240,8 +1253,23 @@
+   OutsideOffset = MAX_UINTN;
+   OutsideCapacity = 0;
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
++#ifdef TB_MEMORY_APP
++  if ((OutsideCapacity != 64) || !TbMemoryAdt (&mPlan, Tree, TreeSize, CommandLine, OutsideOffset)) {
++    Status = EFI_COMPROMISED_DATA;
++    goto Fail;
++  }
++  OutsideCapacity = TB_XNU_RUN_LIMIT;
++#endif
+   if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &WindowFloor, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (!AdtWindowConsistent (WindowFloor, ExcludedOffset)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++#ifdef TB_MEMORY_APP
++  if ((ExcludedCapacity != 64) || (InputsOffset != MAX_UINTN) ||
++      ((WindowFloor != 0) && (WindowFloor != TB_HIGH_BASE))) {
++    Status = EFI_COMPROMISED_DATA;
++    goto Fail;
++  }
++  WindowFloor = TB_HIGH_BASE;
++#endif
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+@@ -1443,6 +1471,12 @@
+                              !DarwinBootArgDisabled (CommandLine, "outside-splash-tail=0");
+   ReleaseOutsideUnusedPil = (OutsideOffset != MAX_UINTN) &&
+                             DarwinBootArgDisabled (CommandLine, "outside-unused-pil=1");
++#ifdef TB_MEMORY_APP
++  // This view can only lose memory. No promotion of payload, firmware, PIL
++  // or framebuffer pages, including during ExitBootServices retries.
++  ReleaseOutsidePayload = OutsideBootServices = FALSE;
++  ReleaseOutsideSplashTail = ReleaseOutsideUnusedPil = FALSE;
++#endif
+   VideoBytes = ((Video[0] != 0) && (Video[2] != 0) && (Video[4] != 0) && (Video[2] <= MAX_UINT64 / Video[4])) ?
+                (Video[2] * Video[4]) : 0;
+   UnusedPilCount = (ReleaseOutsideUnusedPil && (FirmwareFdt != 0)) ?
+@@ -1472,7 +1506,11 @@
+       UnusedPilBytes = (UnusedPilCount != 0) ?
+                        DarwinReleaseOutsideReservedRanges (Map, &MapSize, Capacity, Stride, Address, WindowSize, UnusedPil, UnusedPilCount) : 0;
+       OutsideCount = DarwinOutsideRangesEx (
++#ifdef TB_MEMORY_APP
++                       Map, MapSize, Stride, TB_LOW_END, MAX_UINT64 - TB_LOW_END,
++#else
+                        Map, MapSize, Stride, Address, WindowSize,
++#endif
+                        OutsideBootServices ? EFI_PAGE_SIZE : SIZE_64KB,
+                        OutsideBootServices ? EFI_PAGE_SIZE : SIZE_1MB,
+                        OutsideBootServices,
+@@ -1555,6 +1593,11 @@
+   for (Attempt = 0; Attempt < 3; Attempt++) {
+     MapSize = Capacity;
+     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
++#ifdef TB_MEMORY_APP
++    if (!EFI_ERROR (Status) && !TbMemoryFilter (&mPlan, Map, Capacity, &MapSize, Stride)) {
++      Status = EFI_COMPROMISED_DATA;
++    }
++#endif
+     if (EFI_ERROR (Status)) {
+       if (Attempt == 0) { goto Fail; }
+       DEBUG ((DEBUG_ERROR, "EBS FAIL(GetMap): status=0x%lx attempt=%lu map=0x%lx cap=0x%lx\n", (UINT64)Status, (UINT64)Attempt, (UINT64)MapSize, (UINT64)Capacity));
+@@ -1581,7 +1624,11 @@
+           DarwinReleaseOutsideReservedRanges (Map, &MapSize, Capacity, Stride, Address, WindowSize, UnusedPil, UnusedPilCount);
+         }
+         OutsideCount = DarwinOutsideRangesEx (
++#ifdef TB_MEMORY_APP
++                         Map, MapSize, Stride, TB_LOW_END, MAX_UINT64 - TB_LOW_END,
++#else
+                          Map, MapSize, Stride, Address, WindowSize,
++#endif
+                          OutsideBootServices ? EFI_PAGE_SIZE : SIZE_64KB,
+                          OutsideBootServices ? EFI_PAGE_SIZE : SIZE_1MB,
+                          OutsideBootServices,
+@@ -1636,6 +1683,57 @@
+
+ STATIC UNIXNU_LOADER_PROTOCOL mLoader = { UNIXNU_LOADER_REVISION, Boot };
+
++#ifdef TB_MEMORY_APP
++// Runs only after the menu has selected macOS. No protocol is registered,
++// removed or replaced. On failure the parent menu retains Android control.
++EFI_STATUS
++EFIAPI
++UefiMain (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
++{
++  EFI_LOADED_IMAGE_PROTOCOL *Self;
++  EFI_MEMORY_DESCRIPTOR     *Map;
++  EFI_STATUS                Status;
++  TB_ANDROID_HANDOFF        Record;
++  UINTN                     Capacity, Size, Key, Stride;
++  UINT64                    InitrdSize;
++  BOOLEAN                   Valid;
++
++  (VOID)SystemTable;
++  Status = gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Self);
++  if (EFI_ERROR (Status)) { return Status; }
++  if ((Self == NULL) || (Self->DeviceHandle == NULL)) { return EFI_NOT_FOUND; }
++  CopyMem (&Record, TB_HANDOFF, sizeof (Record));
++  if (((Record.Profile != 0x5442373100010108ULL) && (Record.Profile != 0x544237310001010CULL)) ||
++      !TbAndroidRangesValid (Record.Dtb, Record.DtbBytes, Record.InitrdStart, Record.InitrdEnd)) {
++    return EFI_UNSUPPORTED;
++  }
++  Map = NULL;
++  Capacity = 0;
++  ZeroMem (&mPlan, sizeof (mPlan));
++  Status = GetMap (&Map, &Capacity, &Size, &Key, &Stride);
++  if (EFI_ERROR (Status)) {
++    if (Map != NULL) { FreePool (Map); }
++    return Status;
++  }
++  InitrdSize = Record.InitrdEnd - Record.InitrdStart;
++  Valid = (Stride >= sizeof (*Map)) && (Size % Stride == 0) &&
++          (LocateFirmwareFdt (Map, Size, Stride) == Record.Dtb) &&
++          (DarwinReadableRamRun (Map, Size, Stride, Record.Dtb, Record.DtbBytes) == Record.DtbBytes) &&
++          (DarwinReadableRamRun (Map, Size, Stride, Record.InitrdStart, InitrdSize) == InitrdSize) &&
++          (CalculateCrc32 ((VOID *)(UINTN)Record.Dtb, Record.DtbBytes) == Record.DtbCrc) &&
++          (CalculateCrc32 ((VOID *)(UINTN)Record.InitrdStart, InitrdSize) == Record.InitrdCrc) &&
++          TbMemoryPlan ((CONST UINT8 *)(UINTN)Record.Dtb, Record.DtbBytes, Record.Dtb,
++                        Record.InitrdStart, Record.InitrdEnd, (UINT32)(Record.Profile & 0xff), &mPlan) &&
++          TbMemoryFilter (&mPlan, Map, Capacity, &Size, Stride);
++  FreePool (Map);
++  if (!Valid) { return EFI_COMPROMISED_DATA; }
++  mImage = ImageHandle;
++  Print (L"TB710FU-MEM1: %u GiB, %u grants, high end %lx\n",
++         mPlan.RamGiB, (UINT32)mPlan.Count, mPlan.HighEnd);
++  return UniXNUStartXnuWithLoader (ImageHandle, Self->DeviceHandle, &mLoader);
++}
++#else
++
+ STATIC
+ EFI_STATUS
+ EFIAPI
+@@ -1665,3 +1763,4 @@
+   }
+   return Status;
+ }
++#endif
+--- /dev/null
++++ b/DarwinBootPkg/Driver/TbMemoryBoot.c
+@@ -0,0 +1,4 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Compile the private ESP application separately from the resident DXE driver.
++#define TB_MEMORY_APP 1
++#include "DarwinBoot.c"
+--- /dev/null
++++ b/DarwinBootPkg/Driver/TbMemoryBoot.inf
+@@ -0,0 +1,46 @@
++## SPDX-License-Identifier: BSD-2-Clause-Patent
++[Defines]
++  INF_VERSION = 0x00010019
++  BASE_NAME = TbMemoryBoot
++  FILE_GUID = DB14F714-A256-463D-B078-69559A5929D7
++  MODULE_TYPE = UEFI_APPLICATION
++  VERSION_STRING = 0.1
++  ENTRY_POINT = UefiMain
++
++[Sources]
++  TbMemoryBoot.c
++  PackedRamdisk.h
++  MemoryWindow.h
++  LoaderInputs.h
++  BootArgs.h
++  BootVideo.h
++  DiagFont.h
++  Entry.S
++
++[Packages]
++  MdePkg/MdePkg.dec
++  tb710fuPkg/tb710fuPkg.dec
++  UniXNUPkg/UniXNUPkg.dec
++
++[LibraryClasses]
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  MemoryAllocationLib
++  PrintLib
++  UefiBootServicesTableLib
++  UefiApplicationEntryPoint
++  UniXNULib
++  Tb710fuMemoryLib
++  UefiLib
++
++[Protocols]
++  gEfiSimpleFileSystemProtocolGuid ## CONSUMES
++  gEfiLoadedImageProtocolGuid ## CONSUMES
++  gEfiGraphicsOutputProtocolGuid ## CONSUMES
++  gEfiBlockIoProtocolGuid ## SOMETIMES_CONSUMES
++  gEfiDecompressProtocolGuid ## SOMETIMES_CONSUMES
++
++[Guids]
++  gEfiFileInfoGuid
++  gEfiHobListGuid ## SOMETIMES_CONSUMES ## SystemTable
