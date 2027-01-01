@@ -1,19 +1,6 @@
 /** @file
-  TB710FU 电池 / 充电 DXE（SPMI PMIC 充电器块，只读）。
-
-  为什么走 SPMI：
-    同机设备树没有独立的电量计或充电 IC 节点，电源信息由 PM8550 家族的
-    PMIC 充电器块提供；因此 UEFI 侧唯一可用的通道是 SPMI 观测者读。
-
-  取值与校验：
-    - 电压：读 CHGR 的 VBAT ADC（12 位），按 6V 满量程换算；
-      结果必须落在 2.5V..5.2V，否则按“不可读”处理；
-    - 充电状态：读实时状态寄存器的 VBUS / CHG 位段；
-    - 电量百分比：由电压按锂电放电曲线粗映射，标为估算。
-
-  未标定部分（docs/硬件事实.md 的 [TBD]）：
-    - 充电器块所属 SID 与外设基址默认 SID 7（PM8550B）/ 0x1000，可用 PCD 覆盖；
-    - 若实机读回不合理，界面显示“电池不可用”，不会显示假电量。
+  Picker battery estimate and PMIC diagnostics. VBAT uses the board scale.
+  The off-mode charger uses the ADSP fuel gauge after DSP startup.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -129,7 +116,6 @@ ReadBatteryVoltage (
 {
   EFI_STATUS  Status;
   UINT16      Raw;
-  UINT32      Code;
   UINT32      Millivolts;
 
   // 先试充电器侧 VBAT_SNS（0x94），失败再试电量计侧（0x8F）
@@ -141,7 +127,6 @@ ReadBatteryVoltage (
     return Status;
   }
 
-  Code       = Raw;
   Millivolts = AdcCodeToMillivolts (Raw);
 
   if ((Millivolts < 2500U) || (Millivolts > 5200U)) {
@@ -171,11 +156,11 @@ ReadChargerPowerMw (
   UINT64      Mw;
 
   *PowerMw = 0;
-  Status = Adc5ReadChannel (ADC5_IIN_SMB, FALSE, &RawIin);
+  Status = Adc5ReadChannel (ADC5_IIN_SMB, TRUE, &RawIin);
   if (EFI_ERROR (Status) || (RawIin == 0U) || (RawIin == 0xFFFFU)) {
     return EFI_DEVICE_ERROR;
   }
-  Status = Adc5ReadChannel (ADC5_USB_SNS_V_16, FALSE, &RawVusb);
+  Status = Adc5ReadChannel (ADC5_USB_SNS_V_16, TRUE, &RawVusb);
   if (EFI_ERROR (Status) || (RawVusb == 0U) || (RawVusb == 0xFFFFU)) {
     return EFI_DEVICE_ERROR;
   }

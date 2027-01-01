@@ -13,7 +13,6 @@
 #define ADC5_HS                  0x45U
 #define ADC5_HS_READY            0x01U
 #define ADC5_STATUS1             0x46U
-#define ADC5_STATUS1_EOC         BIT0
 #define ADC5_STATUS1_FAULT       BIT7
 #define ADC5_EOC_STS             0x4AU
 #define ADC5_EOC_CH0             BIT0
@@ -167,7 +166,7 @@ STATIC CONST struct {
   { 6, 0x0F, 0x00 }  // 0x55: minimum settling time (15 us)
 };
 
-// The installed battery DXE inherits these fields and uses a different
+// The battery DXE inherits these fields for VBAT and uses a different
 // scale. Restore only the changed bits without posting another request.
 STATIC
 EFI_STATUS
@@ -209,42 +208,28 @@ Adc5RestoreFields (
 
 STATIC
 EFI_STATUS
-Adc5ReadChannelAt (
-  IN  UINT8   SdamSid,
-  IN  UINT16  Base,
-  IN  UINT8   TargetSid,
+Adc5ReadChannel (
   IN  UINT8   Channel,
-  IN  BOOLEAN Fresh,
+  IN  BOOLEAN Absolute,
   OUT UINT16  *Code
   )
 {
+  UINT8       SdamSid   = (UINT8)PcdGet8 (PcdAdc5Sid);
+  UINT8       TargetSid = (UINT8)PcdGet8 (PcdPmicChargerSid);
+  UINT16      Base      = (UINT16)PcdGet16 (PcdAdc5Base);
   EFI_STATUS  Status;
   UINT8       Config[ADC5_CONFIG_LEN];
   UINT8       Saved[ARRAY_SIZE (mAdc5FreshFields)];
   UINTN       Field;
-  UINT8       Value;
   UINTN       Index;
-  UINTN       Poll;
   UINTN       Pass;
   UINT16      Sample;
 
-  if (Fresh) {
-    Status = Adc5WaitFresh (SdamSid, Base, Adc5Prepare);
-    if (EFI_ERROR (Status)) {
-      return Status;
-    }
-  } else {
-    // Keep the legacy diagnostic/DXE path and its single conversion.
-    for (Poll = 0; Poll < 150; Poll++) {
-      Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_HS), &Value);
-      if (!EFI_ERROR (Status) && (Value == ADC5_HS_READY)) {
-        break;
-      }
-      MicroSecondDelay (100);
-    }
-    if (Poll == 150) {
-      return EFI_TIMEOUT;
-    }
+  // Only SDAM0 channel 0 is reserved for immediate conversions. Do not
+  // retry on the thermal monitor's SDAM1 after a failed handshake.
+  Status = Adc5WaitFresh (SdamSid, Base, Adc5Prepare);
+  if (EFI_ERROR (Status)) {
+    return Status;
   }
 
   // Keep the board settings when switching the target and channel.
@@ -258,52 +243,28 @@ Adc5ReadChannelAt (
   Config[1] = 0x80;                      // CHAN_CONV_REQ
   Config[2] = 0x01;                      // TIME_IMMEDIATE
   Config[5] = Channel;                   // ADC_CH_SEL_CTL
-  if (Fresh) {
+  if (Absolute) {
     for (Field = 0; Field < ARRAY_SIZE (mAdc5FreshFields); Field++) {
       Index = mAdc5FreshFields[Field].Index;
       Saved[Field] = Config[Index];
       Config[Index] = (UINT8)((Config[Index] & ~mAdc5FreshFields[Field].Mask) |
                               mAdc5FreshFields[Field].Bits);
     }
-  } else {
-    if ((Config[3] & 0x30) == 0) {
-      Config[3] |= 0x08;                   // Keep the board's decimation default.
-    }
-    Config[4] |= 0x80;                     // FAST_AVG enable
-    Config[6] &= 0x0F;
   }
 
   // Discard the first result after switching the mux. Do not expose either
   // reading until both conversions and both acknowledgements have succeeded.
-  for (Pass = 0; Pass < (Fresh ? 2U : 1U); Pass++) {
+  for (Pass = 0; Pass < 2U; Pass++) {
     Status = Adc5Start (SdamSid, Base, Config);
     if (EFI_ERROR (Status)) {
       break;
     }
-    if (Fresh) {
-      Status = Adc5WaitFresh (SdamSid, Base, Adc5Converted);
-      if (EFI_ERROR (Status)) {
-        break;
-      }
-    } else {
-      for (Poll = 0; Poll < 500; Poll++) {
-        Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_STATUS1), &Value);
-        if (!EFI_ERROR (Status) && ((Value & ADC5_STATUS1_EOC) != 0)) {
-          break;
-        }
-        MicroSecondDelay (1000);
-      }
-      if (Poll == 500) {
-        Status = EFI_TIMEOUT;
-        break;
-      }
-    }
-    Status = Tb710fuPmicRead16 (SdamSid, (UINT16)(Base + ADC5_DATA0), &Sample);
+    Status = Adc5WaitFresh (SdamSid, Base, Adc5Converted);
     if (EFI_ERROR (Status)) {
       break;
     }
-    if (!Fresh) {
-      (VOID)Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_EOC_CLR), ADC5_STATUS1_EOC);
+    Status = Tb710fuPmicRead16 (SdamSid, (UINT16)(Base + ADC5_DATA0), &Sample);
+    if (EFI_ERROR (Status)) {
       break;
     }
     Status = Adc5PostClear (SdamSid, Base, ADC5_EOC_CLR);
@@ -319,7 +280,7 @@ Adc5ReadChannelAt (
       break;
     }
   }
-  if (Fresh) {
+  if (Absolute) {
     EFI_STATUS Restore = Adc5RestoreFields (SdamSid, Base, Saved);
     if (!EFI_ERROR (Status)) {
       Status = Restore;
@@ -327,32 +288,6 @@ Adc5ReadChannelAt (
   }
   if (!EFI_ERROR (Status)) {
     *Code = Sample;
-  }
-  return Status;
-}
-
-STATIC
-EFI_STATUS
-Adc5ReadChannel (
-  IN  UINT8   Channel,
-  IN  BOOLEAN Fresh,
-  OUT UINT16  *Code
-  )
-{
-  EFI_STATUS  Status;
-  UINT8       SdamSid;
-  UINT8       TargetSid;
-  UINT16      Base;
-
-  SdamSid   = (UINT8)PcdGet8 (PcdAdc5Sid);
-  TargetSid = (UINT8)PcdGet8 (PcdPmicChargerSid);
-  Base      = (UINT16)PcdGet16 (PcdAdc5Base);
-
-  Status = Adc5ReadChannelAt (SdamSid, Base, TargetSid, Channel, Fresh, Code);
-  // Only SDAM0 reserves channel 0 for immediate conversions. Do not
-  // acknowledge the thermal monitor at SDAM1 for a boot decision.
-  if (!Fresh && EFI_ERROR (Status) && (Base == 0x9000U)) {
-    Status = Adc5ReadChannelAt (SdamSid, 0x9100U, TargetSid, Channel, Fresh, Code);
   }
   return Status;
 }

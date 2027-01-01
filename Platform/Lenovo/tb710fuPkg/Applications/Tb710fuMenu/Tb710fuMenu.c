@@ -297,11 +297,7 @@ RefreshBatteryState (
   mUiState.BatteryMv       = 0;
   mUiState.BatteryCharging = FALSE;
   mUiState.BatteryFull     = FALSE;
-  /* Keep last valid PowerMw across transient GetInfo failures so the UI
-   * never flickers between "X.XW" and "--W". */
-  if (mBattery == NULL) {
-    mUiState.BatteryPowerMw = 0;
-  }
+  mUiState.BatteryPowerMw  = 0;
 
   if (mBattery != NULL) {
     ZeroMem (&Info, sizeof (Info));
@@ -334,7 +330,6 @@ RefreshPickerBattery (VOID)
   if (mUiState.HasBattery) {
     LastSample = GetPerformanceCounter ();
   } else {
-    mUiState.BatteryPowerMw = 0;
     if (HadBattery && (mBattery != NULL) &&
         (GetTimeInNanoSecond (GetPerformanceCounter () - LastSample) < 15000000000ULL)) {
       mUiState.BatteryPercent = Percent;
