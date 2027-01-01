@@ -5,6 +5,24 @@
 #include <Library/BaseMemoryLib.h>
 #include <Library/Tb710fuMemoryLib.h>
 
+STATIC
+BOOLEAN
+LowRamUsable (CONST EFI_MEMORY_DESCRIPTOR *Entry)
+{
+  UINT64 Attributes;
+
+  Attributes = Entry->Attribute;
+  if ((Entry->Type != EfiConventionalMemory) ||
+      ((Attributes & (EFI_MEMORY_RP | EFI_MEMORY_RO)) != 0)) {
+    return FALSE;
+  }
+
+  // Mu reports SYS_MEM_CAP as cache capabilities (normally 0x100F).
+  // WP is a cache mode, not the RO access restriction. Accept WP only
+  // alongside WB, without changing the descriptor's attributes.
+  return (Attributes & (EFI_MEMORY_WP | EFI_MEMORY_WB)) != EFI_MEMORY_WP;
+}
+
 BOOLEAN
 TbMemoryFilter (CONST TB_MEMORY_PLAN *Plan, EFI_MEMORY_DESCRIPTOR *Map,
                 UINTN Capacity, UINTN *Size, UINTN Stride)
@@ -39,9 +57,7 @@ TbMemoryFilter (CONST TB_MEMORY_PLAN *Plan, EFI_MEMORY_DESCRIPTOR *Map,
     }
     End = Base + Entry->NumberOfPages * EFI_PAGE_SIZE;
     if (((Entry->Attribute & EFI_MEMORY_RUNTIME) != 0) ||
-        ((Base < TB_LOW_END) &&
-         ((Entry->Type != EfiConventionalMemory) ||
-          ((Entry->Attribute & (EFI_MEMORY_RP | EFI_MEMORY_WP | EFI_MEMORY_RO)) != 0)))) {
+        ((Base < TB_LOW_END) && !LowRamUsable (Entry))) {
       Entry->Type = EfiReservedMemoryType;
       continue;
     }

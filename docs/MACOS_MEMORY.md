@@ -35,6 +35,8 @@ python -B stage_memory_update.py --source old-esp --output new-8
 4. 只修改 DarwinBoot 的内存表副本与本次启动的 Apple 设备树副本。选择高位主窗口时保持 32 MiB 对齐。低位表只接受 4 GiB 以下、没有运行时标记和读写保护的 `EfiConventionalMemory`，按 64 KiB 对齐，最小 1 MiB，最多列 16 段。禁止引入 EFI 启动服务、显示尾段和未使用的 PIL 区。
 5. 每次取得最终内存表和重试 `ExitBootServices` 时重新筛选，期间不调用内存分配服务。交接前的容量错配、CRC 错误、文件错误均返回菜单，不回退到无筛选的加载器。退出启动服务后不能再返回 EFI 菜单。
 
+本机 Mu 的 `GetMemoryMap` 可以在同一段常规内存上同时列出多种缓存能力（`0x100F`）。其中 `EFI_MEMORY_WP` 表示缓存模式。它与 `EFI_MEMORY_WB` 同时出现时，保留该段继续参与筛选。单独的 WP、读保护 `EFI_MEMORY_RP`、只读 `EFI_MEMORY_RO` 和 `EFI_MEMORY_RUNTIME` 仍会阻止低位内存交接。筛选不改任何内存属性。
+
 ## 离线复核
 
 使用打好补丁的源目录、Clang 和 Python 3.11+。macOS 构建工作流会在主机上检查两档内存和 Android 分流。默认测试在临时目录生成只有长度与头部字段的模拟文件，不执行 Android 代码。可额外指定 `--android /path/to/ANDROID.IMG` 以本机原厂内核进行相同检查。保留区变化、晚分配、溢出和拒绝路径均在模拟的 EFI 服务上验证。

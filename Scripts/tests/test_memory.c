@@ -76,13 +76,37 @@ static int allowed(const TB_MEMORY_PLAN *p,UINT64 start,UINT64 end) {
   return 0;
 }
 typedef struct { EFI_MEMORY_DESCRIPTOR desc; UINT64 extra; } SLOT;
+#define BOARD_CACHE_CAPS (EFI_MEMORY_UC | EFI_MEMORY_WC | EFI_MEMORY_WT | EFI_MEMORY_WB | EFI_MEMORY_WP)
 static SLOT slot(UINT32 type,UINT64 start,UINT64 end) {
   SLOT s={0};
   s.desc.Type=type;
+  s.desc.Attribute=BOARD_CACHE_CAPS;
   s.desc.PhysicalStart=start;
   s.desc.NumberOfPages=(end-start)/4096;
   s.extra=0x579579579ULL;
   return s;
+}
+static void cache_attributes(void) {
+  // DXE clears EFI_MEMORY_ACCESS_MASK but preserves the cache capabilities.
+  CHECK(BOARD_CACHE_CAPS==0x100f && !(BOARD_CACHE_CAPS & EFI_MEMORY_ACCESS_MASK));
+  const struct { UINT64 attrs; int keep; } cases[]={
+    {0,1}, {EFI_MEMORY_WB,1}, {BOARD_CACHE_CAPS,1}, {EFI_MEMORY_WP|EFI_MEMORY_WB,1},
+    {BOARD_CACHE_CAPS|EFI_MEMORY_XP,1}, {EFI_MEMORY_WP,0}, {EFI_MEMORY_WP|EFI_MEMORY_UC,0},
+    {BOARD_CACHE_CAPS|EFI_MEMORY_RUNTIME,0}, {BOARD_CACHE_CAPS|EFI_MEMORY_RO,0},
+    {BOARD_CACHE_CAPS|EFI_MEMORY_RP,0}
+  };
+  TB_MEMORY_PLAN plan={0};
+  plan.Count=1;
+  plan.Runs[0].Start=0x84a00000;
+  plan.Runs[0].End=0x84c00000;
+  for (UINTN i=0;i<ARRAY_SIZE(cases);++i) {
+    SLOT entry=slot(EfiConventionalMemory,plan.Runs[0].Start,plan.Runs[0].End);
+    entry.desc.Attribute=cases[i].attrs;
+    UINTN size=sizeof(entry);
+    CHECK(TbMemoryFilter(&plan,&entry.desc,size,&size,sizeof(entry)));
+    CHECK(entry.desc.Type==(cases[i].keep?EfiConventionalMemory:EfiReservedMemoryType));
+    CHECK(entry.desc.Attribute==cases[i].attrs && size==sizeof(entry));
+  }
 }
 static void presentation(TB_MEMORY_PLAN *plan,UINT8 *tree,UINTN len,const char *args) {
   UINTN outside=find_key(tree,len,"darwinboot-memory-outside");
@@ -127,9 +151,9 @@ static void replay(const TB_MEMORY_PLAN *p,UINTN retry) {
   map[n++]=slot(EfiLoaderData,0x89000000,0x8A000000);
   map[n++]=slot(EfiBootServicesData,0x8A000000,0x8B000000);
   map[n++]=slot(EfiConventionalMemory,0x8B000000,0x8B800000);
-  map[n-1].desc.Attribute=EFI_MEMORY_RUNTIME;
+  map[n-1].desc.Attribute|=EFI_MEMORY_RUNTIME;
   map[n++]=slot(EfiConventionalMemory,0x8B800000,0x8C000000);
-  map[n-1].desc.Attribute=EFI_MEMORY_RO;
+  map[n-1].desc.Attribute|=EFI_MEMORY_RO;
   map[n++]=slot(retry?EfiBootServicesData:EfiConventionalMemory,0x8C000000,0x8D000000);
   map[n++]=slot(EfiConventionalMemory,0x8D000000,TB_LOW_END);
   UINTN size=n*sizeof(SLOT),stride=sizeof(SLOT);
@@ -147,7 +171,7 @@ static void replay(const TB_MEMORY_PLAN *p,UINTN retry) {
     EFI_MEMORY_DESCRIPTOR *d=&map[i].desc;
     if (DarwinMemoryUsable(d->Type)) {
       CHECK(allowed(p,d->PhysicalStart,d->PhysicalStart+d->NumberOfPages*4096));
-      CHECK(!(d->Attribute&(EFI_MEMORY_RUNTIME|EFI_MEMORY_RO)));
+      CHECK(d->Attribute==BOARD_CACHE_CAPS);
     }
   }
   UINT64 lower,upper,usable,excluded,bytes;
@@ -187,6 +211,7 @@ static void replay(const TB_MEMORY_PLAN *p,UINTN retry) {
 
 int main(int argc,char **argv) {
   CHECK(argc==6);
+  cache_attributes();
   UINT32 ram=atoi(argv[1]);
   int valid=atoi(argv[2]);
   UINTN len,alen,tlen;
