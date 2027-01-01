@@ -18,6 +18,10 @@
   Tb710fuMenu.c
   Tb710fuTarget.c
   Tb710fuMenuUi.c
+  Tb710fuCharge.c
+  Tb710fuAdspPil.c
+  QcomSmem.c
+  QcomGlink.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -30,12 +34,14 @@
   BaseMemoryLib
   DebugLib
   DevicePathLib
+  DxeServicesTableLib
   FdtLib
   IoLib
   MemoryAllocationLib
   PcdLib
   PrintLib
   Tb710fuBootSlotLib
+  Tb710fuI2cLib
   Tb710fuPmicLib
   TimerLib
   UefiApplicationEntryPoint

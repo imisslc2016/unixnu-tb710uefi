@@ -157,8 +157,6 @@ ReadBatteryVoltage (
  *  IIN_SMB (0x19) prescale = 1280/4100; USB_SNS_V_16 (0x11) divided by 16.
  *  power_mw = vusb_uv * iin_ua / 1e9. Returns 0 if unreadable.
 **/
-STATIC UINT32  mLastValidPowerMw = 0;
-
 STATIC
 EFI_STATUS
 ReadChargerPowerMw (
@@ -172,9 +170,7 @@ ReadChargerPowerMw (
   UINT64      VusbUv;
   UINT64      Mw;
 
-  /* Hold the last valid reading on transient ADC failures so the UI does not
-   * flicker between "X.XW" and "--W". Caller clears on adapter removal. */
-  *PowerMw = mLastValidPowerMw;
+  *PowerMw = 0;
   Status = Adc5ReadChannel (ADC5_IIN_SMB, FALSE, &RawIin);
   if (EFI_ERROR (Status) || (RawIin == 0U) || (RawIin == 0xFFFFU)) {
     return EFI_DEVICE_ERROR;
@@ -189,8 +185,7 @@ ReadChargerPowerMw (
   if (Mw > 200000ULL) {
     return EFI_DEVICE_ERROR;
   }
-  mLastValidPowerMw = (UINT32)Mw;
-  *PowerMw = mLastValidPowerMw;
+  *PowerMw = (UINT32)Mw;
   return EFI_SUCCESS;
 }
 
@@ -296,10 +291,9 @@ BatteryGetInfo (
     Info->AdapterPresent = Adapter;
   }
 
-  if (Info->ChargeState == Tb710fuChargeNoAdapter) {
-    mLastValidPowerMw = 0;
+  if (Info->ChargeState != Tb710fuChargeNoAdapter) {
+    (VOID)ReadChargerPowerMw (&Info->PowerMw);
   }
-  (VOID)ReadChargerPowerMw (&Info->PowerMw);
   if (Info->PowerMw > 0U) {
     DEBUG ((DEBUG_INFO, "Tb710fuBattery: USB input power=%umW\n", Info->PowerMw));
   }

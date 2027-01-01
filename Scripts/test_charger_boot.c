@@ -68,22 +68,23 @@ int main(void) {
         assert(trailer("androidboot.mode=normal",pad,1)==TbBootInvalid);
         assert(trailer("androidboot.mode=normal",pad,2)==TbBootInvalid);
     }
-    // Include VBUS range boundaries, no cable and the ADC failure sentinel.
+    // Expected outcomes for both a retained and a lost DDR one-shot.
     const uint32_t voltages[]={0,99,3999,4000,5000,9000,15000,20000,22000,22001,UINT32_MAX};
     unsigned cases=0;
     for (int pon=0;pon<=1;pon++)
-      for (int abl=TbBootUnspecified;abl<=TbBootInvalid;abl++)
-        for (unsigned i=0;i<sizeof voltages/sizeof *voltages;i++) {
-          uint32_t mv=voltages[i];
-          int valid=mv>=4000 && mv<=22000;
-          TB_MENU_PATH path=TbMenuPath(pon,(TB_BOOT_INTENT)abl,mv);
-          assert((path==TbMenuNormal)==(!pon || abl==TbBootNormal));
-          assert((path==TbMenuChargeWindow)==
-                 (pon && ((valid && (abl==TbBootUnspecified || abl==TbBootKeepCharger || abl==TbBootInvalid)) ||
+      for (int once=0;once<=1;once++)
+        for (int abl=TbBootUnspecified;abl<=TbBootInvalid;abl++)
+          for (unsigned i=0;i<sizeof voltages/sizeof *voltages;i++) {
+            uint32_t mv=voltages[i];
+            int valid=mv>=4000 && mv<=22000;
+            TB_MENU_PATH path=TbMenuPath(pon,once,(TB_BOOT_INTENT)abl,mv);
+            assert((path==TbMenuNormal)==(!once && (!pon || abl==TbBootNormal)));
+            assert((path==TbMenuChargeWindow)==
+                   (!once && pon && ((valid && (abl==TbBootUnspecified || abl==TbBootKeepCharger || abl==TbBootInvalid)) ||
                                     (mv==UINT32_MAX && abl==TbBootKeepCharger))));
-          assert(path==TbMenuNormal || path==TbMenuHold || path==TbMenuChargeWindow);
-          ++cases;
-        }
+            assert(path==TbMenuNormal || path==TbMenuHold || path==TbMenuChargeWindow);
+            ++cases;
+          }
     assert(TbAblIntent("androidboot.mode=charger",25,TbBootNormal)==TbBootConflict);
     assert(TbAblIntent("androidboot.mode=normal",24,TbBootKeepCharger)==TbBootConflict);
     assert(TbAblIntent("androidboot.mode=normal",24,TbBootInvalid)==TbBootInvalid);
@@ -94,14 +95,15 @@ int main(void) {
     assert(TbAblIntent("androidboot.mode=chargerX",
                  sizeof("androidboot.mode=chargerX"),TbBootUnspecified)==TbBootInvalid);
     assert(TbAblIntent(NULL,0,TbBootKeepCharger)==TbBootKeepCharger);
-    assert(TbMenuPath(1,TbBootKeepCharger,0)==TbMenuHold);
-    assert(TbMenuPath(1,TbBootKeepCharger,UINT32_MAX)==TbMenuChargeWindow);
-    assert(TbMenuPath(1,TbBootUnspecified,UINT32_MAX)==TbMenuHold);
-    assert(TbMenuPath(1,TbBootNormal,5000)==TbMenuNormal);
-    assert(TbMenuPath(1,TbBootConflict,5000)==TbMenuHold);
+    assert(TbMenuPath(1,0,TbBootKeepCharger,0)==TbMenuHold);
+    assert(TbMenuPath(1,0,TbBootKeepCharger,UINT32_MAX)==TbMenuChargeWindow);
+    assert(TbMenuPath(1,0,TbBootUnspecified,UINT32_MAX)==TbMenuHold);
+    assert(TbMenuPath(1,0,TbBootNormal,5000)==TbMenuNormal);
+    assert(TbMenuPath(1,1,TbBootNormal,5000)==TbMenuHold);
+    assert(TbMenuPath(1,0,TbBootConflict,5000)==TbMenuHold);
     assert(TB_CHARGE_WINDOW_MS==5000U);
-    assert(TbMenuPath(1,TbBootInvalid,5000)==TbMenuChargeWindow);
-    assert(TbMenuPath(1,TbBootInvalid,0)==TbMenuHold);
-    assert(TbMenuPath(1,TbBootInvalid,UINT32_MAX)==TbMenuHold);
-    printf("PASS boot intent, conflicts, bounded cmdline/bootconfig, %u PON/ABL/VBUS cases\n",cases);
+    assert(TbMenuPath(1,0,TbBootInvalid,5000)==TbMenuChargeWindow);
+    assert(TbMenuPath(1,0,TbBootInvalid,0)==TbMenuHold);
+    assert(TbMenuPath(1,0,TbBootInvalid,UINT32_MAX)==TbMenuHold);
+    printf("PASS boot intent, conflicts, bounded cmdline/bootconfig, %u power/DDR cases\n",cases);
 }

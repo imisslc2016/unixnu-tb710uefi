@@ -1,6 +1,7 @@
-# 单槽 + ESP 全内核引导 + 引导阶段关机充电
+# 单槽 ESP 引导和关机充电的早期实现
 
-> 这是上游 `76d7a53` 的 Android、Linux 和 KPMF 实测记录，保留原文供查阅。当前分支的 12 GiB、macOS、16 KiB 内核与独立 BootShim 方案见[构建与打包说明](../README.md)。本文中的部署命令和测试结论仅适用于当时的设备配置。
+> 本文保留 [#4](https://github.com/limingerf/unixnu-tb710uefi/pull/4) 和 [#8](https://github.com/limingerf/unixnu-tb710uefi/pull/8) 的 Android + Linux 实测记录。下文中的“上游”和“本分支”均指当时版本。
+> 当前构建保留 Android，编译时在 macOS 和 Linux 之间二选一。当前充电页读取 ADSP 电量计，不再使用下文的 `battery.cap` 估算和实验开关。构建、分区及文件清单见 [README](../README.md)，退出方式见[菜单说明](MENU_CONFIG.md)。
 
 > 本分支 `feat/single-slot-esp-boot` 相对 `main` 的**工作机制改进**，已在 TB710FU（SM8650Q-AB，
 > 仅 A 槽可启动的实机配置）上完成 Android / Linux / 关机充电三条路径端到端验证。
@@ -83,23 +84,62 @@ salt `b344ddc1`、rollback `1736035200`、三条 prop）与生产基线一致。
 直接启动 `\EFI\BOOT\BOOTAA64.EFI`；GRUB 加载 ESP 上的 Arch 内核/initrd/DTB。
 默认 3 秒倒计时，超时进入 Linux；`ACTION_RECOVERY` 返回 `EFI_UNSUPPORTED`，原 recovery 菜单位改为关机。
 
-## 5. 引导阶段关机充电（off-mode charging）
+## 5. 引导阶段关机 PD 快充（纯 UEFI，无 Linux/initramfs）
 
-关机插电时先由第一级提供充电候选标志，再由 ESP 菜单核对启动意图与供电。详见[插电启动](MENU_CONFIG.md#插电启动)。
+关机插电时不进 Linux、不进普通菜单，第一级引导阶段直接由 **UEFI + ADSP 自主完成 Type-C/PD 协商**，
+外接充电器表实测 **35–38 W** 快充（生产 `boot_a` `9501f521…`、ESP `MENU.EFI` `5a864d85…`）：
 
 1. **判据**：`Tb710fuMenuLauncher.c::MenuPonIsCharger()` 通过 SPMI MMIO
    （CORE `0x0C400000` / CONFIG `0x0C42D000` / OBS `0x0C440000`, stride `0x20`）
    读取 PMK8550 `SDAM_5/6`（PID `0x74`/`0x75`）全窗 `0x40..0xBF` 各 128 B，
    采用周期边界判据：最新 `RESET_TRIGGER(0x06)` 定界，边界后最早 `PON_TRIGGER(0x01)`
    命中 charger 表（`0x71C2` 等）即判关机充电。
-2. **传递**　`0x81CE4500` 的 `CHARGERG` 标志仅为开机原因提示。菜单会核实本次启动的 ABL 意图和实时 USB 电压，允许按键、触摸或串口选择系统。PON 和 ABL 都要求充电时，允许首次采样未就绪的设备在 5 秒内重试。未两次确认供电就停留在菜单。充电倒计时不会启动操作系统。
-3. **UI**：`Tb710fuMenuUi.c::UiRenderCharger()` 复刻 Linux 样式（圆形进度环、绿/琥珀/红分档、
-   SDF 大号数字、闪电多边形、真实功率 `--W`）；充电态以真实 USB 输入功率 `PowerMw >= 100` 为准
-   （PMIC `ChargerStatus` 位段在本机不可靠），拔电检测同样要求 `PowerMw < 100` 防误关机。
-4. **按键**：50 ms 轮询，短按电源键熄/亮屏，15 s 无操作自动熄屏，
-   按音量键或**长按电源 2 s** 直接回菜单，恢复背光并暂停倒计时。
-5. **与安卓路径的交互**：关机插电后若用户从菜单点安卓，ABL DTB 里可能残留
+2. **传递**：判 charger 写 `0x81CE4500 = "CHARGERG"`；`MENU.EFI` 在 `InitGraphics()` 与协议定位后
+   拦截进 `RunUefiChargerUi()`，绝不加载菜单或引导 Linux；判 normal 则清零标志走正常菜单。
+3. **纯 UEFI ADSP/PD 启动链**（`Applications/Tb710fuMenu/Tb710fuAdspPil.c`，生产态无条件执行）：
+   - RPMH RSC AMC active-only 五票（ARC `lcx/lmx=0x180`, `cx/xo=0x80` + BCM `LP0=0x50050`）；
+   - AOSS QMP（`0x0C300000`）`load_state adsp on` + IPCC 门铃；
+   - QSEE PAS 加载 `ADSP_DTB.MBN`(pas=36) 与 `ADSP.MBN`(pas=1)，元数据 <4 GiB / 4K 对齐 /
+     `EFI_MEMORY_UC`，成功后不释放；
+   - SMEM `(0,2)` PT[1] `0x19F000` + 2 MiB SMEM 设 UC；SMP2P out 429 三条目
+     `master-kernel=0 / rdbg=0 / sleepstate=1`，ADSP inbound 443 回报
+     `slave-kernel=0x6`（READY+handover）；
+   - GLINK SMEM 传输（478/479/480）必须协商 `GLINK_FEATURE_INTENT_REUSE=1`（非 INTENTLESS），
+     VERSION/OPEN/INTENT 双向全通后 ADSP 自主拉起 `charger_pd` 完成 PD 协商。
+4. **充电 UI**（`Tb710fuMenuUi.c::UiRenderCharger()` + `Tb710fuMenu.c`）：
+   - 电量以 ESP `\EFI\TB710FU\battery.cap`（Arch `tb-battery-esp.service` 写入的 QBG 真值）为基线；
+     充电门控成立（`VBAT > BaseMv + 60mV` 且连续 3 次 500 ms 采样）后，改用**能量积分**替代旧的
+     `0.03%/mV` 电压过压代理：`RefreshBatteryState()` 记录已标定的 `Info.PowerMw`（约为外接表 0.81×），
+     每 500 ms `Delta = PmW × 1.09 × 500ms × 100 / 3600000 / 34100mWh`（88% 效率、8860 mAh × 3.85 V，
+     `PmW` 上限 60000 mW、总上限 80%），每整数 1% 变化即重绘，拔电立即归零；
+   - `GetInfo()` 长充后偶发失败时保持最后一次有效功率（`mChgInputPowerMw`）与充电门控，
+     显示门控改为 `HasBase || mUiState.HasBattery`，积分与显示均不冻结；全程**零 SDAM 写入**
+     （MENU.EFI 写 SDAM 会与 PBS/ADSP 的 PD 协商争用并导致 PD 复位），不动 `boot_a` / `Tb710fuBatteryDxe`；
+   - **不显示功率数字**：UEFI 阶段 SID7 充电器寄存器 `0x1000..0x10FF` 全不可读，ADSP QRTR 无回应，
+     不存在直接 VBUS/IIN 遥测源，故仅用已标定 `Info.PowerMw` 做积分、不打印假瓦数；
+   - 闪电右移 1 个 SDF 字宽并下移半字高，仅在推断为 PD 快充（充电门控成立且
+     `VBAT >= BaseMv + 90mV`）时在其右侧显示粗体 `PD`；`RunUefiChargerUi()` 跟踪
+     `LastPd`，`mChgPd` 变化时置 `Dirty` 触发静态层缓存重绘，避免跨 +90 mV 后不显示 PD；
+     字库为 16 字形
+     `DroidSans-Bold.ttf` SDF（`gen_font_sdf.py`，em=256 / spread=10，含 `P`/`D`）。
+5. **电池驱动修复**（`Drivers/Tb710fuBatteryDxe/Tb710fuBatteryDxe.c`）：切通道前清陈旧 EOC、
+   二次转换丢弃首次（修双态功率跳变）、去功率粘滞，配合 `PcdAdc5Sid/Base`、`PcdPmicChargerSid`。
+6. **按键与拔电自动关机**：50 ms 轮询，短按电源键熄/亮屏，15 s 无操作自动熄屏，
+   **长按电源 2 s** 清充电标志并冷复位进菜单；拔电自动关机采用已验证的 VBAT 过压充电门控
+   `HasBase && (mChgOnCount == 0U)`（`CHG_POLL_MS=500`、`CHG_UNPLUG_MS=4000`，4 s 消抖），
+   取代早期会误关机的 ADC PowerMw 判据，超时黑屏 + 关背光 + `EfiResetShutdown`；
+   基线 `battery.cap` 缺失时不触发关机。
+7. **测试接口保留**：`Tb710fuAdspPil.c` 中 `TbEspWriteStatus()` 与全部 `PD_*` 测试入口
+   （`ForceChargerOnce`/`RpmhProbe`/`ScmAbiProbe`/`GlinkProbe`/`PowerCalLog`/`DiagAutoExit`/
+   `QrtrPdr`/`UcsiPd`/`ChargerDiagDump`/`VbusProbe`）仅在生产态函数首部早返回关闭，源码全保留；
+   删除早返回、恢复 `TbEspWriteStatus()` 与 `Tb710fuCachePath2Flags()` 的 ESP flag 读取即可重新启用。
+8. **与安卓路径的交互**：关机插电后若用户从菜单点安卓，ABL DTB 里可能残留
    `androidboot.mode=charger`，由第 4.1 节的等长中和改为 `normal `，避免进入安卓 charger 黑屏。
+9. **电量统计 BUG 修复验收（2026-12-30）**：旧电压过压代理在 20%→50% 实充时仅显示 29%；
+   能量积分 v6 实机验收（66% 起充 9V PD 37 W 稳定 8 min → 80% 充电上限）UEFI 显示 **80**，
+   回 Arch QBG `capacity=80` / `battery.cap=80 4153` / `status=Not charging`，**零偏差**、PD 稳定无复位。
+   生产 `MENU.EFI`=`5a864d85e2933a8fcc63cc4d46be961146e2bebf0b8aa7b1377e77e537e80a86`；
+   回滚基线 `f4e8f6b05a9a81c5dd01612414287ab0f5ecf7707a85be776b4e33b138e37270`。
 
 ## 6. 握手内存地址（只读/约定，勿与内核加载区重叠）
 

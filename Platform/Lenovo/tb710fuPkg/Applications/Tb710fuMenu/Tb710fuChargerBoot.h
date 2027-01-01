@@ -197,7 +197,7 @@ TbAblIntent (
 typedef enum {
   TbMenuNormal,        // normal slot and timeout policy
   TbMenuHold,          // interactive only
-  TbMenuChargeWindow   // interactive, then verify VBUS again before charging
+  TbMenuChargeWindow   // interactive, then verify VBUS again before the DSP
 } TB_MENU_PATH;
 
 #define TB_CHARGE_WINDOW_MS  5000U
@@ -227,10 +227,14 @@ STATIC
 TB_MENU_PATH
 TbMenuPath (
   IN BOOLEAN        ChargerPon,
+  IN BOOLEAN        Requested,
   IN TB_BOOT_INTENT Intent,
   IN UINT32         UsbMv
   )
 {
+  if (Requested) {
+    return TbMenuHold;
+  }
   if (!ChargerPon || (Intent == TbBootNormal)) {
     return TbMenuNormal;
   }
