@@ -1617,15 +1617,26 @@ QuiesceAndroidUsb (VOID)
   // A subsequent selection must verify the halt again even without SerialIo.
   STATIC BOOLEAN HaltPending = FALSE;
   CONST CHAR16 *Failure = L"USB U4 请断开数据线重试";
+  BOOLEAN VerifyStop;
   EFI_TPL OldTpl;
   UINT32 Control;
   UINT32 Pending;
   UINTN Poll;
 
-  if (!HaltPending) {
-    if ((mSerial == NULL) || !UsbCdcCore () || UsbDataDetached ()) {
+  VerifyStop = HaltPending;
+  if (!VerifyStop) {
+    if ((mSerial == NULL) || !UsbCdcCore ()) {
       return NULL;
     }
+    // USBRESET and DISCONNECT both leave address zero and EP0 enabled.
+    // RUN_STOP can still be set. Let the CDC poller finish in that case,
+    // even with no DTR or no host. If the resident driver already requested
+    // a stop, verify the halt and drain any remaining events below.
+    Control = MmioRead32 (TB_USB_DCTL);
+    VerifyStop = ((Control & (BIT31 | BIT30)) == 0) &&
+                 (MmioRead32 (TB_USB_DEVTEN) == 0) && UsbDataDetached ();
+  }
+  if (!VerifyStop) {
     if ((mSerial->GetControl == NULL) ||
         (MmioRead32 (TB_USB_DEVTEN) != 0xA07U) ||
         ((MmioRead32 (TB_USB_DCTL) & (BIT31 | BIT30)) != BIT31) ||
@@ -1643,10 +1654,11 @@ QuiesceAndroidUsb (VOID)
   OldTpl = gBS->RaiseTPL (TPL_NOTIFY);
   Control = MmioRead32 (TB_USB_DCTL);
   if (!UsbCdcCore () || !UsbDataDetached () || ((Control & BIT30) != 0) ||
-      (MmioRead32 (TB_USB_DEVTEN) != (HaltPending ? 0U : 0xA07U)) ||
-      (!HaltPending && (((Control & BIT31) == 0) ||
-                       ((MmioRead32 (TB_USB_HS_CTRL) & TB_USB_OVERRIDE) != BIT28)))) {
-    if (!HaltPending) {
+      (MmioRead32 (TB_USB_DEVTEN) != (VerifyStop ? 0U : 0xA07U)) ||
+      (VerifyStop && !HaltPending && ((Control & BIT31) != 0)) ||
+      (!VerifyStop && (((Control & BIT31) == 0) ||
+                      ((MmioRead32 (TB_USB_HS_CTRL) & TB_USB_OVERRIDE) != BIT28)))) {
+    if (!VerifyStop) {
       (VOID)UsbSessionOverride (TB_USB_OVERRIDE);
     }
     gBS->RestoreTPL (OldTpl);
