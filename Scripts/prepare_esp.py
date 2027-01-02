@@ -40,9 +40,9 @@ def stock_inputs(boot):
         dec = zlib.decompressobj(31)
         data = dec.decompress(data, 0x2400001)
         require(dec.eof and not dec.unused_data and not dec.unconsumed_tail, "unexpected Android gzip layout")
-    require(len(data) >= 64 and data[56:60] == b"ARM\x64" and
-            (len(data), struct.unpack_from("<I", data, 4)[0]) in ANDROID,
-            "unrecognised Android Image, verify this build before adding a new boot target")
+    require(64 <= len(data) <= 0x2400000 and data[56:60] == b"ARM\x64" and
+            (struct.unpack_from("<I", data, 4)[0] & 0xFC000000) == 0x14000000,
+            "unrecognised Android Image: expected valid ARM64 Linux Image header")
     return boot[:PAGE], data
 
 

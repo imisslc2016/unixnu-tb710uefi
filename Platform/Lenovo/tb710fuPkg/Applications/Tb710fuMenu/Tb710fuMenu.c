@@ -1483,11 +1483,12 @@ StockAndroidImage (
   // Raw ARM64 Image from the same Android build as the vendor DTB/initrd.
   // Match the upstream image or the 12 GiB ZUXOS 470 backup. Never treat
   // an Android boot container or a truncated file as an executable image.
-  if ((Bytes < 0x40) || (Head[0x38 / 4] != 0x644D5241U)) {
+  if ((Bytes < 0x40) || (Bytes > TB_ANDROID_LOAD_MAX) || (Head[0x38 / 4] != 0x644D5241U)) {
     return FALSE;
   }
-  return ((Bytes == 0x21FBA00U) && (Head[1] == 0x146FA8CAU)) ||
-         ((Bytes == 0x21C9A00U) && (Head[1] == 0x146F28BBU));
+  // Accept any valid ARM64 Linux Image whose +4 entry is an unconditional branch (B <imm26>),
+  // including stock ZUXOS builds and KernelSU/Magisk-patched boot kernels.
+  return ((Head[1] & 0xFC000000U) == 0x14000000U);
 }
 
 STATIC

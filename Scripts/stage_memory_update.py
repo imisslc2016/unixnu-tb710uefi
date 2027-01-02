@@ -46,9 +46,10 @@ def stage(source, firmware, output):
     require(menu_ok(original[MENU],ram), 'the installed menu belongs to a different profile')
     with (source/ANDROID).open('rb') as f:
         head = f.read(64)
-        require(head[56:60] == b'ARM\x64' and
-                ((source/ANDROID).stat().st_size,struct.unpack_from('<I',head,4)[0]) in
-                ((0x21FBA00,0x146FA8CA),(0x21C9A00,0x146F28BB)), 'expected an existing stock Android Image')
+        require(len(head) == 64 and head[56:60] == b'ARM\x64' and
+                64 <= (source/ANDROID).stat().st_size <= 0x2400000 and
+                (struct.unpack_from('<I',head,4)[0] & 0xFC000000) == 0x14000000,
+                'expected an existing valid ARM64 Android Image')
         f.seek(0)
         android = hashlib.file_digest(f,'sha256').hexdigest()
     tree, cfg, meta = prepare_pair(original[ADT], original[CFG], ram)
