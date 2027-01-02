@@ -39,8 +39,10 @@ def memory_exe(edk,driver,work,env,compiler):
 def android_test(edk,unixnu,work,env,compiler,ram,image):
     source=(MENU/'Tb710fuMenu.c').read_text(encoding='utf8')
     a=source.index('STATIC\nBOOLEAN\nStockAndroidImage')
-    b=source.index('\n}',source.index('BootAndroidHandoff (',a))+2
-    (work/'android.inc').write_text(source[a:b]+'\n',encoding='utf8')
+    a_end=source.index('\n}',source.index('LoadEspAndroidImage (',a))+2
+    b_start=source.index('STATIC\nEFI_STATUS\nBootAndroidHandoff (',a_end)
+    b=source.index('\n}',b_start)+2
+    (work/'android.inc').write_text(source[a:a_end]+'\n\n'+source[b_start:b]+'\n',encoding='utf8')
     exe=work/'dispatch.exe'
     subprocess.run([*flags(edk,compiler),'-I',MENU,'-I',work,'-I',unixnu/'Include',
                     '-DTB710FU_MACOS=1',f'-DTB710FU_RAM_GIB={ram}',TESTS/'test_dispatch.c','-o',exe],
