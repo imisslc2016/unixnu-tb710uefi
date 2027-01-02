@@ -31,11 +31,11 @@ def sha(data):
 def stock_inputs(boot, android_kernel=None):
     # Only the original v4 template supplies the first-stage header. A donor
     # kernel must never replace its boot arguments or inject a ramdisk.
-    version, size, ramdisk, signature = boot_header(boot, len(boot))
+    version, page, size, ramdisk, signature = boot_header(boot, len(boot))
     require(version == 4 and ramdisk == 0 and signature == 0,
             "expected a v4 template with separate init_boot and vendor_boot")
-    data = read_kernel(android_kernel) if android_kernel else decode_kernel(boot[PAGE:PAGE+size])
-    return boot[:PAGE], data
+    data = read_kernel(android_kernel) if android_kernel else decode_kernel(boot[page:page+size])
+    return boot[:page], data
 
 
 def boot_image(header, shim, fd):
@@ -180,7 +180,7 @@ if __name__ == "__main__":
     parser.add_argument("--firmware", type=Path, required=True, help="one built profile directory")
     parser.add_argument("--stock-boot", type=Path, required=True, help="matching Android boot_a v4 backup")
     parser.add_argument("--android-kernel", type=Path,
-                        help="use only the kernel from this boot v3/v4 or raw/gzip/LZ4 Image for the ESP")
+                        help="use only the kernel from this boot v0-v4 or raw/gzip/LZ4 Image for the ESP")
     parser.add_argument("--output", type=Path, required=True, help="new offline staging directory")
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--unixnu", type=Path, help="the prepared EFI/UniXNU directory")

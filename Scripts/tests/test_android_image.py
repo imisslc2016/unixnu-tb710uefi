@@ -64,6 +64,23 @@ class AndroidImageTest(unittest.TestCase):
                     stock_inputs(data, src)
         self.assertEqual(stock_inputs(boot(gzip.compress(image())))[1], image())
 
+    def test_legacy_kernel_offset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "boot.img"
+            for version, page in enumerate((2048, 4096, 16384)):
+                header = bytearray(page)
+                header[:8] = b"ANDROID!"
+                struct.pack_into("<I", header, 8, len(image()))
+                struct.pack_into("<II", header, 36, page, version)
+                if version:
+                    struct.pack_into("<I", header, 1644, 1648 if version == 1 else 1660)
+                src.write_bytes(header + image())
+                self.assertEqual(read_kernel(src), image())
+                struct.pack_into("<I", header, 36, page - 1)
+                src.write_bytes(header + image())
+                with self.assertRaises(ValueError):
+                    read_kernel(src)
+
     def test_reject_invalid_input(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "boot.img"

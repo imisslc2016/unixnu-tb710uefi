@@ -21,8 +21,8 @@ def image_layout(head, size):
     require(len(head) >= 64 and 68 <= size <= LIMIT and head[56:60] == b"ARM\x64",
             "expected a raw arm64 Image within RAM_Low0")
     code0, code1, _, image_size = struct.unpack_from("<IIQQ", head)
-    offset, branch = (0, code0) if code0 & 0xfc000000 == 0x14000000 else (4, code1)
-    require(branch & 0xfe000000 == 0x14000000, "missing forward arm64 B instruction")
+    offset, branch = (0, code0) if (code0 & 0xfc000000) == 0x14000000 else (4, code1)
+    require((branch & 0xfe000000) == 0x14000000, "missing forward arm64 B instruction")
     target = offset + ((branch & 0x01ffffff) << 2)
     require(64 <= target <= size - 4, "arm64 branch outside kernel data")
     require(not image_size or target + 4 <= image_size <= LIMIT, "invalid arm64 image_size")
@@ -31,18 +31,31 @@ def image_layout(head, size):
 
 
 def boot_header(head, length):
-    """Android boot v3/v4, including donors with a ramdisk or GKI signature."""
-    require(len(head) >= PAGE and head[:8] == MAGIC, "missing Android boot header")
-    size, ramdisk, _, header_size = struct.unpack_from("<4I", head, 8)
+    """Locate the kernel as in AOSP mkbootimg. Only v4 can supply the UEFI template."""
+    require(len(head) >= 44 and head[:8] == MAGIC, "missing Android boot header")
+    size, = struct.unpack_from("<I", head, 8)
     version, = struct.unpack_from("<I", head, 40)
-    require((version, header_size) in ((3, 1580), (4, 1584)), "expected Android boot v3 or v4")
+    require(version <= 4 and size, "unsupported boot version or missing Android kernel")
+    if version < 3:
+        ramdisk, = struct.unpack_from("<I", head, 16)
+        page, = struct.unpack_from("<I", head, 36)
+        header_size = (1632, 1648, 1660)[version]
+        require(len(head) >= header_size and page >= header_size and (page & (page - 1)) == 0,
+                "invalid legacy Android boot page")
+        if version:
+            require(struct.unpack_from("<I", head, 1644)[0] == header_size, "invalid legacy header size")
+    else:
+        page = PAGE
+        ramdisk, _, header_size = struct.unpack_from("<3I", head, 12)
+        require(len(head) >= page and header_size == (1580 if version == 3 else 1584),
+                "invalid Android boot v3/v4 header")
     signature = struct.unpack_from("<I", head, 1580)[0] if version == 4 else 0
-    end = PAGE + size
+    end = page + size
     for part in (ramdisk, signature):
         if part:
-            end = ((end + PAGE - 1) & -PAGE) + part
-    require(size and end <= length, "missing kernel or truncated Android boot image")
-    return version, size, ramdisk, signature
+            end = ((end + page - 1) & -page) + part
+    require(end <= length, "truncated Android boot image")
+    return version, page, size, ramdisk, signature
 
 
 def _lz4(data):
@@ -95,7 +108,8 @@ def read_kernel(path):
         length = path.stat().st_size
         head = source.read(PAGE)
         if head.startswith(MAGIC):
-            _, size, _, _ = boot_header(head, length)
+            _, offset, size, _, _ = boot_header(head, length)
+            source.seek(offset)
         else:
             source.seek(0)
             size = length
@@ -108,7 +122,7 @@ def read_kernel(path):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("source", type=Path, help="boot v3/v4, Image, Image.gz or Image.lz4")
+    cli.add_argument("source", type=Path, help="boot v0-v4, Image, Image.gz or Image.lz4")
     cli.add_argument("output", type=Path, help="new ANDROID.IMG file")
     args = cli.parse_args()
     try:
