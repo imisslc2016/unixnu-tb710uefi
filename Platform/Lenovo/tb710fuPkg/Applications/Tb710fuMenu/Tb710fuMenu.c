@@ -38,6 +38,7 @@
 #include "Tb710fuMenuUi.h"
 #include "Tb710fuTarget.h"
 #include "Tb710fuMenuReturn.h"
+#include "Tb710fuMenuConfig.h"
 
 typedef enum {
   ACTION_BOOT,
@@ -47,6 +48,7 @@ typedef enum {
   ACTION_EDL,
   ACTION_SLOT_INFO,
   ACTION_CDC,
+  ACTION_TOGGLE_CHARGER,
   ACTION_REBOOT,
   ACTION_SHUTDOWN,
   ACTION_BACK,
@@ -57,6 +59,8 @@ STATIC EFI_HANDLE mBootVolume;
 STATIC BOOLEAN    mTargetReady;
 STATIC INTN       mTargetTimeout;
 STATIC TB_MENU_PATH mBootPath;
+STATIC BOOLEAN    mChargerEnabled = TRUE;
+STATIC TB_CHARGER_CONFIG mChargerConfig = TbCfgAbsent;
 
 STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL  *mGop;
 STATIC TB710FU_UI_SURFACE            mSurface;
@@ -529,7 +533,7 @@ GetCardAction (
     ACTION_EDL,
     ACTION_SLOT_INFO,
     ACTION_CDC,
-    ACTION_SHUTDOWN,
+    ACTION_TOGGLE_CHARGER,
     ACTION_BACK
   };
 
@@ -592,7 +596,7 @@ BuildPageCards (
     mUiState.Cards[2].Available = mSlotOk;
 
     // 3: 高级工具（第二排顺序：高级菜单、重启、关机）
-    UnicodeSPrint (mSubBuf[3], sizeof (mSubBuf[3]), L"EDL · Fastbootd · 信息 · 串口");
+    UnicodeSPrint (mSubBuf[3], sizeof (mSubBuf[3]), L"充电设置 · EDL · Fastbootd · 信息");
     mUiState.Cards[3].Title     = L"高级工具";
     mUiState.Cards[3].Subtitle  = mSubBuf[3];
     mUiState.Cards[3].Icon      = UI_ICON_TOOLS;
@@ -657,13 +661,14 @@ BuildPageCards (
     mUiState.Cards[3].Tone      = (mSerial != NULL) ? UI_STATUS_READY : UI_STATUS_DIM;
     mUiState.Cards[3].Available = (mSerial != NULL);
 
-    // 4: 关机
-    UnicodeSPrint (mSubBuf[4], sizeof (mSubBuf[4]), L"安全断电关机");
-    mUiState.Cards[4].Title     = L"关机";
+    // 4: 关机充电开关（持久化于 ESP \EFI\TB710FU\STATE\MENU.CFG）
+    UnicodeSPrint (mSubBuf[4], sizeof (mSubBuf[4]), L"%s",
+                   mChargerEnabled ? L"已开启 · 接线进入充电" : L"已关闭 · 接线自动启动");
+    mUiState.Cards[4].Title     = L"关机充电";
     mUiState.Cards[4].Subtitle  = mSubBuf[4];
-    mUiState.Cards[4].Icon      = UI_ICON_SHUTDOWN;
-    mUiState.Cards[4].IconColor = UI_COLOR_DANGER;
-    mUiState.Cards[4].Tone      = UI_STATUS_DANGER;
+    mUiState.Cards[4].Icon      = UI_ICON_CHARGER;
+    mUiState.Cards[4].IconColor = mChargerEnabled ? UI_COLOR_OK : UI_COLOR_WARN;
+    mUiState.Cards[4].Tone      = mChargerEnabled ? UI_STATUS_READY : UI_STATUS_WARN;
     mUiState.Cards[4].Available = TRUE;
 
     UnicodeSPrint (mSubBuf[5], sizeof (mSubBuf[5]), L"返回启动菜单");
@@ -935,7 +940,7 @@ ShowSystemInfoModal (
   VOID
   )
 {
-  TB710FU_UI_INFO_ROW            Rows[11];
+  TB710FU_UI_INFO_ROW            Rows[12];
   UINTN                          Count = 0;
   UINTN                          BatteryRow;
   UINT8                          Other;
@@ -1025,6 +1030,20 @@ ShowSystemInfoModal (
   BatteryRow = Count++;
   UnicodeSPrint (Rows[BatteryRow].Label, sizeof (Rows[BatteryRow].Label), L"电池状态");
   FormatBatteryRow (&Rows[BatteryRow]);
+
+  // 5. 关机充电设置
+  UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"关机充电");
+  if (mChargerConfig == TbCfgError) {
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"已开启（读取失败）");
+    Rows[Count].ValueColor = UI_COLOR_WARN;
+  } else if (mChargerEnabled) {
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"已开启（接线进入充电）");
+    Rows[Count].ValueColor = UI_COLOR_OK;
+  } else {
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"已关闭（接线自动启动）");
+    Rows[Count].ValueColor = UI_COLOR_WARN;
+  }
+  Count++;
 
   // 5. 触控状态
   UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"触控芯片");
@@ -1223,6 +1242,9 @@ DoCdcTest (
   }
 
   AsciiSPrint (Buffer, sizeof (Buffer), "touch: ready=%u\r\n", mTouchReady ? 1U : 0U);
+  SerialPrint (Buffer);
+  AsciiSPrint (Buffer, sizeof (Buffer), "charger_cfg: enabled=%u state=%u\r\n",
+               mChargerEnabled ? 1U : 0U, (UINT32)mChargerConfig);
   SerialPrint (Buffer);
 
   if (mPanelPower != NULL) {
@@ -1781,6 +1803,39 @@ BootAndroidHandoff (
 
 STATIC
 EFI_STATUS
+SetChargerConfig (
+  IN BOOLEAN  Enable,
+  IN BOOLEAN  ShowToast
+  )
+{
+  CHAR8  Line[64];
+
+  if (TbWriteChargerConfig (mBootVolume, Enable)) {
+    mChargerEnabled = Enable;
+    mChargerConfig  = Enable ? TbCfgChargerOn : TbCfgChargerOff;
+    AsciiSPrint (Line, sizeof (Line), "CFG: charger=%u\r\n", Enable ? 1U : 0U);
+    SerialPrint (Line);
+    if (ShowToast) {
+      ShowToastAndWait (
+        Enable ? L"关机充电已开启 · 接线进入充电" : L"关机充电已关闭 · 接线自动启动",
+        Enable ? UI_COLOR_OK : UI_COLOR_WARN,
+        1600
+        );
+    }
+    return EFI_SUCCESS;
+  }
+  mChargerConfig  = TbReadChargerConfig (mBootVolume);
+  mChargerEnabled = (mChargerConfig != TbCfgChargerOff);
+  AsciiSPrint (Line, sizeof (Line), "CFG: charger write failed (state=%u)\r\n", (UINT32)mChargerConfig);
+  SerialPrint (Line);
+  if (ShowToast) {
+    ShowToastAndWait (L"写入关机充电设置失败", UI_COLOR_DANGER, 2200);
+  }
+  return EFI_DEVICE_ERROR;
+}
+
+STATIC
+EFI_STATUS
 ExecuteAction (
   IN TB710FU_MENU_ACTION  Action
   )
@@ -1806,6 +1861,8 @@ ExecuteAction (
     case ACTION_CDC:
       DoCdcTest ();
       return EFI_SUCCESS;
+    case ACTION_TOGGLE_CHARGER:
+      return SetChargerConfig (!mChargerEnabled, TRUE);
     case ACTION_REBOOT:
       MenuPsciColdReset ();
       return EFI_SUCCESS;
@@ -1826,8 +1883,20 @@ SerialDispatch (
   )
 {
   if ((AsciiStrCmp (Command, "help") == 0) || (AsciiStrCmp (Command, "?") == 0)) {
-    SerialPrint ("commands: boot | " TB_TARGET_NAME " | android | fastbootd | fastboot | edl | diag | slot | reboot | shutdown | help\r\n");
+    SerialPrint ("commands: boot | " TB_TARGET_NAME " | android | charger [on|off] | fastbootd | fastboot | edl | diag | slot | reboot | shutdown | help\r\n");
     return FALSE;
+  } else if (AsciiStrCmp (Command, "charger") == 0) {
+    CHAR8  Buf[64];
+    AsciiSPrint (Buf, sizeof (Buf), "charger: %a (state=%u)\r\n",
+                 mChargerEnabled ? "on" : "off", (UINT32)mChargerConfig);
+    SerialPrint (Buf);
+    return FALSE;
+  } else if (AsciiStrCmp (Command, "charger on") == 0) {
+    (VOID)SetChargerConfig (TRUE, TRUE);
+    return TRUE;
+  } else if (AsciiStrCmp (Command, "charger off") == 0) {
+    (VOID)SetChargerConfig (FALSE, TRUE);
+    return TRUE;
   } else if ((AsciiStrCmp (Command, "boot") == 0) ||
 #if TB710FU_MACOS
              (AsciiStrCmp (Command, "xnu") == 0) ||
@@ -2112,10 +2181,10 @@ PrintEntry (
   IN CONST CHAR8    *Failure
   )
 {
-  CHAR8 Line[144];
+  CHAR8 Line[160];
   AsciiSPrint (Line, sizeof (Line),
-               "ENTRY: pon=%u once=%u abl=%u usb_mv=%u valid=%u path=%u timeout_ms=%u fail=%a\r\n",
-               Pon, Once, (UINT32)Intent, UsbMv == MAX_UINT32 ? 0U : UsbMv,
+               "ENTRY: pon=%u once=%u charger_cfg=%u abl=%u usb_mv=%u valid=%u path=%u timeout_ms=%u fail=%a\r\n",
+               Pon, Once, mChargerEnabled ? 1U : 0U, (UINT32)Intent, UsbMv == MAX_UINT32 ? 0U : UsbMv,
                UsbMv != MAX_UINT32, (UINT32)mBootPath, TimeoutMs, Failure);
   SerialPrint (Line);
 }
@@ -2314,15 +2383,22 @@ UefiMain (
     MenuRequested = TRUE;
     SerialPrint ("ENTRY: return hold=1\r\n");
   }
+  mChargerConfig  = TbReadChargerConfig (mBootVolume);
+  mChargerEnabled = (mChargerConfig != TbCfgChargerOff);
+  if (mChargerConfig == TbCfgError) {
+    MenuRequested = TRUE;
+    SerialPrint ("ENTRY: cfg error hold=1\r\n");
+  }
   Status = InitGraphics ();
   if (ChargerPon) {
     ((volatile UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] = 0;
     Intent = MenuAblBootIntent (&AblFailure);
   }
-  // Always sample before starting ADSP. Fastboot reboot is often classified
-  // as a normal boot even when VBUS is still present. Never let a connected
-  // cable steal a consumed OS retry or restart its charging countdown.
-  if (!MenuRequested) {
+  // Always sample before starting ADSP when off-mode charging is enabled.
+  // Fastboot reboot is often classified as a normal boot even when VBUS is
+  // still present. Never let a connected cable steal a consumed OS retry or
+  // restart its charging countdown.
+  if (!MenuRequested && mChargerEnabled) {
     UsbMv = MenuUsbMv ();
     if ((UsbMv == MAX_UINT32) || ((UsbMv < 4000U) && (!ChargerPon || (Intent == TbBootNormal)))) {
       // Reject a transient low while the PC port is being re-enumerated.
@@ -2331,14 +2407,14 @@ UefiMain (
       UsbMv = MenuUsbMv ();
     }
   }
-  mBootPath = TbMenuPath (ChargerPon, MenuRequested, Intent, UsbMv);
+  mBootPath = TbMenuPathWithCharger (mChargerEnabled, ChargerPon, MenuRequested, Intent, UsbMv);
   // Do not race ADSP for ADC5 later. Unknown power cannot authorize an
   // automatic decision. A held, ambiguous or retry boot stays interactive.
   if ((mBootPath == TbMenuChargeWindow) && !TbVbusPresent (UsbMv)) {
     mBootPath = TbMenuHold;
   }
   if (EFI_ERROR (Status)) {
-    if (ChargerPon || (mBootPath != TbMenuNormal)) {
+    if ((mChargerEnabled && ChargerPon) || (mBootPath != TbMenuNormal)) {
       return EFI_ABORTED;
     }
     return Tb710fuStartTarget (mBootVolume);
@@ -2352,7 +2428,10 @@ UefiMain (
   ZeroMem (&mUiState, sizeof (mUiState));
   mGaugeTrace[0] = 0;
   // A consumed retry must never revisit the startup that led to the reset.
-  if (!MenuRequested && ((mBootPath == TbMenuNormal) || (mBootPath == TbMenuChargeWindow)) &&
+  // When off-mode charging is disabled for unattended debugging, skip ADSP
+  // startup too so missing or slow ADSP firmware cannot stall auto-boot.
+  if (!MenuRequested && mChargerEnabled &&
+      ((mBootPath == TbMenuNormal) || (mBootPath == TbMenuChargeWindow)) &&
       !PreparePickerGauge ()) {
     mBootPath = TbMenuHold;
   }
@@ -2738,7 +2817,7 @@ UefiMain (
     }
     BatteryTickMs += 10U;
 
-    if (!RepeatedEntry && (ChargerPon || TbVbusPresent (UsbMv)) &&
+    if (!RepeatedEntry && (ChargerPon || TbVbusPresent (UsbMv) || !mChargerEnabled) &&
                (((mBootPath == TbMenuChargeWindow) ? ElapsedMs : BatteryTickMs) >= 1500U)) {
       PrintEntry (ChargerPon, MenuRequested, Intent, UsbMv, TimeoutMs, AblFailure);
       RepeatedEntry = TRUE;

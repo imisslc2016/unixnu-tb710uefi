@@ -63,7 +63,7 @@ jobs:
           pkg=Platform/Lenovo/tb710fuPkg
           menu="$pkg/Applications/Tb710fuMenu"
           inc=../Mu-Silicium/Mu_Basecore/MdePkg/Include
-          for test in charge charge_adc charge_backlight menu_return; do
+          for test in charge charge_adc charge_backlight menu_return menu_config; do
             extra=()
             if [[ "$test" == charge ]]; then
               extra=("$menu/Tb710fuCharge.c" "$menu/QcomGlink.c" "$menu/QcomSmem.c")

@@ -1200,6 +1200,16 @@ DrawHeroEmblem (
 
 STATIC
 VOID
+DrawBoltAA (
+  IN CONST TB710FU_UI_SURFACE  *S,
+  IN INT32                     Cx,
+  IN INT32                     Top,
+  IN INT32                     Hgt,
+  IN UINT32                    Color
+  );
+
+STATIC
+VOID
 DrawCardIcon (
   IN CONST TB710FU_UI_SURFACE  *S,
   IN TB710FU_UI_ICON           Icon,
@@ -1315,6 +1325,12 @@ DrawCardIcon (
       DrawCapsuleAA (S, Cx - 4, Cy - 13, Cx + 6, Cy + 13, 820, Color, 255U);
       DrawCapsuleAA (S, Cx + 6, Cy + 13, Cx + 13, Cy, 820, Color, 255U);
       DrawCapsuleAA (S, Cx + 13, Cy, Cx + 22, Cy, 820, Color, 255U);
+      break;
+
+    case UI_ICON_CHARGER:
+      // 环形充电闪电图标
+      StrokeCircleArcAA (S, Cx, Cy, 32 * 256, 768, FALSE, 0, Color, 165U);
+      DrawBoltAA (S, Cx, Cy - 24, 48, Color);
       break;
 
     case UI_ICON_SHUTDOWN:
