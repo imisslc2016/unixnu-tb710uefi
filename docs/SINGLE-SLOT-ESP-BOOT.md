@@ -1,7 +1,7 @@
 # 单槽 ESP 引导和关机充电的早期实现
 
 > 本文保留 [#4](https://github.com/limingerf/unixnu-tb710uefi/pull/4) 和 [#8](https://github.com/limingerf/unixnu-tb710uefi/pull/8) 的 Android + Linux 实测记录。下文中的“上游”和“本分支”均指当时版本。
-> 当前构建保留 Android，编译时在 macOS 和 Linux 之间二选一。当前充电页读取 ADSP 电量计，不再使用下文的 `battery.cap` 估算和实验开关。构建、分区及文件清单见 [README](../README.md)，退出方式见[菜单说明](MENU_CONFIG.md)。
+> 下文的内核长度、分支指令和 36 MiB 上限仅为早期记录。现行检查见 [Android 内核交接](BOOT_TARGETS.md#android-内核交接)。当前构建保留 Android，编译时在 macOS 和 Linux 之间二选一。当前充电页读取 ADSP 电量计，不再使用下文的 `battery.cap` 估算和实验开关。构建、分区及文件清单见 [README](../README.md)，退出方式见[菜单说明](MENU_CONFIG.md)。
 
 > 本分支 `feat/single-slot-esp-boot` 相对 `main` 的**工作机制改进**，已在 TB710FU（SM8650Q-AB，
 > 仅 A 槽可启动的实机配置）上完成 Android / Linux / 关机充电三条路径端到端验证。

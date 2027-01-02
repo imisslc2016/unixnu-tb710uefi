@@ -71,7 +71,7 @@ fsck.fat -n "$NEW_ESP"
 
 - **Android + Linux** 将 ARM64 GRUB 放到 ESP 的 `EFI/BOOT/BOOTAA64.EFI`。Linux 根文件系统通常使用独立分区。按发行版要求建立文件系统，确认 GRUB 的搜索条件、内核的 `root=` 与新分区的 UUID 或 PARTUUID 一致。
 - **Android + macOS** 将 `EFI/UniXNU` 和 `EFI/TB710FU/TBMEM.EFI` 放在 ESP。[已有匹配环境的内存更新](MACOS_MEMORY.md)不改变分区大小。内置 UFS 根布局使用另一个 GPT 分区，通常命名为 `unixnu`，与 `tb710fu-root-partition=unixnu` 对应。在空闲区新建时可沿用 Linux filesystem data 类型（`0FC63DAF-8483-4772-8E79-3D69D8477DE4`），按目标 UniXNU 版本部署根镜像和种子。不要将该分区格式化为 FAT32。
-- 两种布局都要保留与原厂内核匹配的 Android 分区。日常选系统不改 A/B 优先级，也无需为第二系统再占用一个 Android 启动槽。
+- 两种布局都要保留与所选 Android 内核匹配的启动分区及厂商模块。日常选系统不改 A/B 优先级，也无需为第二系统再占用一个 Android 启动槽。
 
 ## 已有 unixnu 时如何保留 Data
 
