@@ -52,6 +52,9 @@ VOID
 Reject (TB_CHARGE_STATE *State)
 {
   if (State->Field == Online) {
+    if ((State->Probe == TbUsbWaiting) || (State->Probe == TbUsbRequested)) {
+      State->Probe = TbUsbFailed;
+    }
     State->OfflineCount = 0;
     State->Measure = FALSE;
   }
@@ -87,6 +90,8 @@ ReplyTimeout (CONST TB_CHARGE_STATE *State)
 VOID
 TbGaugeLinkDown (TB_CHARGE_STATE *State)
 {
+  State->LinkCapacity = FALSE;
+  State->Probe = TbUsbFailed;
   State->Pending = FALSE;
   State->Field = Capacity;
   State->OfflineCount = 0;
@@ -107,6 +112,13 @@ TbGaugeRequest (TB_CHARGE_STATE *State, UINT32 Request[6])
       return FALSE;
     }
     Reject (State);
+  }
+  // Finish the in-flight request before taking priority over background
+  // measurements. Online resets both sides of any interrupted power pair.
+  if (State->Probe == TbUsbRequested) {
+    State->Field = Online;
+    State->Next = State->Now;
+    State->Probe = TbUsbWaiting;
   }
   if ((INT32)(State->Now - State->Next) < 0) {
     return FALSE;
@@ -159,12 +171,16 @@ TbGaugeReply (TB_CHARGE_STATE *State, CONST UINT8 *Data, UINT32 Length)
       // Hundredths of one percent. Never turn an invalid sentinel into 0 or 100.
       if (Value <= 10000U) {
         State->HaveCapacity = TRUE;
+        State->LinkCapacity = TRUE;
         State->Percent = (Value + 50U) / 100U;
         State->CapacityAt = State->Now;
       }
       break;
     case Online:
       State->Measure = (Value == 1) || (Value == 2);
+      if (State->Probe == TbUsbWaiting) {
+        State->Probe = State->Measure ? TbUsbPresent : TbUsbFailed;
+      }
       State->Microvolts = 0;
       State->BatteryPresent = FALSE;
       if (!State->Measure) {

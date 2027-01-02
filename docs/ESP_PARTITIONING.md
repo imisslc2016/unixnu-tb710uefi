@@ -113,4 +113,4 @@ print(f"OK: {len(files)} files")
 PY
 ```
 
-检查覆盖清单中列出的文件。启动后 `STATE/MENU.RTN` 会随[充电退出](MENU_CONFIG.md#退出充电与返回菜单)改变。最后核对主备 GPT、系统配置、A 槽状态以及已按设备要求签名的启动容器。`boot_a.unsigned.img` 仅用于后续签名，不放进 ESP。
+检查覆盖清单中列出的文件。正常退出充电页不会改写 `STATE/MENU.RTN`。保留该文件，供 [ADSP 停止失败时的一次性重试](MENU_CONFIG.md#退出充电与返回菜单)使用。最后核对主备 GPT、系统配置、A 槽状态以及已按设备要求签名的启动容器。`boot_a.unsigned.img` 仅用于后续签名，不放进 ESP。

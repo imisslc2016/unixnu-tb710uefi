@@ -6,6 +6,12 @@
 #include <stdio.h>
 #include <string.h>
 #undef NULL
+#ifndef TB710FU_MACOS
+#define TB710FU_MACOS 1
+#endif
+#ifndef TB710FU_RAM_GIB
+#define TB710FU_RAM_GIB 12
+#endif
 #include "../Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenuReturn.h"
 
 enum fault {
@@ -27,6 +33,9 @@ static EFI_SIMPLE_FILE_SYSTEM_PROTOCOL fs;
 static EFI_BOOT_SERVICES services;
 EFI_BOOT_SERVICES *gBS = &services;
 
+VOID *EFIAPI CopyMem(VOID *out, const VOID *in, UINTN n) {
+    return memcpy(out, in, n);
+}
 INTN EFIAPI CompareMem(const VOID *a, const VOID *b, UINTN n) {
     return memcmp(a, b, n);
 }
@@ -131,31 +140,60 @@ int main(void) {
     file.Write = write_file;
     file.Flush = flush;
 
+    assert(TbTakeReturn(NULL)==TbReturnError && !TbArmReturn(NULL,TbReturnTarget));
     setup(OK, 0);
-    assert(!TbMenuReturn(&fs, FALSE) && !m.writable && !m.writes);
-    assert(TbMenuReturn(&fs, TRUE) && m.opens == 3 && m.reads == 3);
-    assert(m.writes == 1 && m.flushes == 1 && m.data[7] == '1' && m.data[4095] == '1');
-    assert(!TbMenuReturn(&fs, TRUE) && m.writes == 1);
-    assert(TbMenuReturn(&fs, FALSE) && m.writes == 2 && m.flushes == 2 && m.reads == 7);
-    assert(m.data[7] == '0' && m.data[4095] == '0');
-    assert(!TbMenuReturn(&fs, FALSE) && m.writes == 2);
-    assert(!TbMenuReturn(NULL, TRUE) && TbMenuReturn(NULL, FALSE));
-    for (int fault = ABSENT; fault <= CHANGED; fault++) {
-        setup((enum fault)fault, 0);
-        assert(!TbMenuReturn(&fs, TRUE));
-        if (fault < WRITE_ERROR || fault == CHANGED) assert(!m.writes);
-        setup((enum fault)fault, 1);
-        assert(TbMenuReturn(&fs, FALSE) == (fault != ABSENT));
-        if (fault < WRITE_ERROR || fault == CHANGED) assert(!m.writes);
-        if (fault == REOPEN_ERROR || fault == BAD_READBACK) assert(m.opens == 3);
-    }
-    for (size_t i = 0; i < sizeof m.data; i++) {
+    assert(TbTakeReturn(&fs)==TbReturnIdle && !m.writable && !m.writes);
+    assert(!TbArmReturn(&fs,TbReturnIdle) && !TbArmReturn(&fs,TbReturnError));
+    for (TB_RETURN_STATE choice = TbReturnPending; choice <= TbReturnTarget; choice++) {
         setup(OK, 0);
-        m.data[i] ^= 1;
-        assert(TbMenuReturn(&fs, FALSE) && !m.writable);
-        assert(!TbMenuReturn(&fs, TRUE) && !m.writes);
+        assert(TbArmReturn(&fs, choice) && m.opens == 2 && m.reads == 2);
+        assert(m.writes == 1 && m.flushes == 1 && !memcmp(m.data, TbReturnTag(choice), 8));
+        assert(!memcmp(m.data, m.data+4088, 8) && !TbArmReturn(&fs, choice) && m.writes == 1);
+        assert(TbTakeReturn(&fs)==choice && m.writes == 2 && m.flushes == 2 && m.reads == 6);
+        assert(!memcmp(m.data, "TBMENU00", 8) && !memcmp(m.data, m.data+4088, 8));
+        assert(TbTakeReturn(&fs)==TbReturnIdle && m.writes == 2);
+
+        for (int fault = ABSENT; fault <= CHANGED; fault++) {
+            setup((enum fault)fault, 0);
+            assert(!TbArmReturn(&fs, choice));
+            if (fault < WRITE_ERROR || fault == CHANGED) assert(!m.writes);
+            setup((enum fault)fault, 0);
+            memcpy(m.data,TbReturnTag(choice),8);
+            memcpy(m.data+4088,m.data,8);
+            assert(TbTakeReturn(&fs)==(fault==ABSENT?TbReturnAbsent:TbReturnError));
+            if (fault < WRITE_ERROR || fault == CHANGED) assert(!m.writes);
+            if (fault == REOPEN_ERROR || fault == BAD_READBACK) assert(m.opens == 3);
+        }
+        for (size_t i = 0; i < sizeof m.data; i++) {
+            setup(OK, 0);
+            memcpy(m.data,TbReturnTag(choice),8);
+            memcpy(m.data+4088,m.data,8);
+            m.data[i] ^= 1;
+            assert(TbTakeReturn(&fs)==TbReturnError && !m.writable);
+            assert(!TbArmReturn(&fs, choice) && !m.writes);
+        }
     }
-    assert(!m.root_open && !m.file_open);
-    printf("PASS: menu return, %d EFI fault cases and 4096 corruptions\n", CHANGED);
+    const char *tags[] = { "TBRTM08M", "TBRTM12M", "TBRTL08L", "TBRTL12L",
+                           "TBRTM08A", "TBRTM12A", "TBRTL08A", "TBRTL12A" };
+    int matches=0;
+    for (int i=0; i<8; i++) {
+        setup(OK, 0);
+        memcpy(m.data,tags[i],8);
+        memcpy(m.data+4088,m.data,8);
+        if (!memcmp(tags[i]+4,TB_RETRY_PROFILE,3)) {
+            assert(TbTakeReturn(&fs)==(i<4?TbReturnTarget:TbReturnAndroid));
+            matches++;
+        } else {
+            assert(TbTakeReturn(&fs)==TbReturnError && !m.writable);
+        }
+    }
+    setup(OK,0);
+    assert(TbArmReturn(&fs,TbReturnAndroid));
+    assert(!TbClearReturn(&fs,TbReturnTarget) && m.writes==1);
+    assert(TbReadReturn(&fs)==TbReturnAndroid && TbClearReturn(&fs,TbReturnAndroid));
+    assert(TbTakeReturn(&fs)==TbReturnIdle);
+    assert(matches==2 && !m.root_open && !m.file_open);
+    printf("PASS: %s one-shot, legacy + Android + target, 8 tags, %d EFI faults per path, 12288 corruptions\n",
+           TB_RETRY_PROFILE, CHANGED);
     return 0;
 }

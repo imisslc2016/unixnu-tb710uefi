@@ -22,8 +22,11 @@
 ## 当前状态
 
 - **macOS**　12 GiB 设备已使用原有 A 槽固件和更新后的 ESP 启动。16 KiB 页、32 MiB 加载对齐，实测可用内存约 10.77 GiB。每次启动按实际空闲区间计算。Metal 短任务偶有耗时波动，仍在观察。详见[内存交接与实测记录](docs/MACOS_MEMORY.md)。
-- **Android**　选择 Android 时直接交接原厂内核，跳过 `TBMEM.EFI`。12 GiB 设备已进入 Android 17 并解锁。另有两次在开机动画前黑屏，接线和复位方式的影响待复核。
+- **Android**　选择 Android 时直接交接原厂内核，跳过 `TBMEM.EFI`。12 GiB 设备已进入 Android 17 并解锁。
+- **关机充电**　退出充电页直接回到可操作的菜单，保留 PD 会话和实时电量。接线自动进入充电页的倒计时从菜单可操作时开始，持续 3 秒。
 - **构建验证**　两种系统组合各有 8 GiB、12 GiB 两个版本，均通过编译和离线打包。8 GiB 的动态映射和本次 Linux 构建尚待实机验证。
+
+> **OriginOS 7（OOS7）接电脑 USB 启动可能失败。** 在 12 GiB 设备上反复测试，接电脑数据线选择 Android 时偶发动画前黑屏或自动重启。怀疑与 OOS7 启动时的 USB 处理或修补模块有关，尚未确认。建议在菜单选择 Android 前拔下电脑数据线，看到开机动画再接回。详见[实测与排查](docs/MENU_CONFIG.md#originos-7-接电脑启动)。
 
 ## 编译固件
 
@@ -45,9 +48,11 @@ TB710FU_OS=linux TB710FU_RAM_GIB=12 bash Scripts/build.sh
 
 在 `Artifacts/<系统>-esp-<内存>gb/` 中取出同一次构建的 `SILICIUM_UEFI.fd`、`BootShim.bin`、`MENU.EFI` 和 `profile.json`。macOS 版还要取出同次构建的 `TBMEM.EFI`。[产物检查](Scripts/check_profile.py)会核对内存表、驱动、系统入口和关机充电组件。仓库根下原有的 `Artifacts/SILICIUM_UEFI.fd` 与 `Artifacts/12gb/` 是旧构建。
 
-### 已有 macOS ESP 时如何更新
+### 已有 ESP 时如何更新
 
-已有匹配的 A 槽固件和 16 KiB 预链接环境时，可按[四文件更新步骤](docs/MACOS_MEMORY.md)从原 ESP 的副本生成增量。更新保留原厂 Android、充电文件和已有分区，无需重写 `boot_a`。两种容量共用动态筛选逻辑，仍须保留本机的早期内存表、菜单规格和 Apple 设备树。校验失败时，在退出 EFI 启动服务前返回菜单。
+如果已经使用 [#6](https://github.com/limingerf/unixnu-tb710uefi/pull/6) 的 A 槽固件和配套 ESP，只更新本次菜单功能时，先备份原 ESP，再在副本中替换同一系统组合、同一内存容量的 `EFI/TB710FU/MENU.EFI`。保留原配的 `ADSP.MBN`、`ADSP_DTB.MBN` 和 `STATE/MENU.RTN`。不用更换 Android 内核或重写 `boot_a`。缺少充电文件时，请按下方打包说明准备。
+
+如需同时更新 macOS 动态内存支持，已有匹配的 A 槽固件和 16 KiB 预链接环境时，可按[四文件更新步骤](docs/MACOS_MEMORY.md)从原 ESP 的副本生成增量。两种容量共用动态筛选逻辑，仍须保留本机的早期内存表、菜单规格和 Apple 设备树。校验失败时，在退出 EFI 启动服务前返回菜单。
 
 ## 自行划分分区
 
@@ -99,9 +104,9 @@ ESP/
     │   ├── MENU.EFI                  两版共有
     │   ├── TBMEM.EFI                 仅 macOS，动态内存交接
     │   ├── ANDROID.IMG               原厂 Image，不含 Android boot 头
-    │   ├── ADSP.MBN                  关机 PD 充电
+    │   ├── ADSP.MBN                  菜单电量计和关机 PD 充电
     │   ├── ADSP_DTB.MBN              与 ADSP.MBN 配套
-    │   └── STATE/MENU.RTN            退出充电后暂停一次
+    │   └── STATE/MENU.RTN            ADSP 停止失败时记住一次启动选择
     ├── BOOT/BOOTAA64.EFI             仅 Linux
     └── UniXNU/                       仅 macOS
         ├── unixnu.toml
@@ -114,20 +119,22 @@ ESP/
             └── scratch-data.img
 ```
 
-将 `ESP/` 的内容放到分区根目录，使菜单路径为 `/EFI/TB710FU/MENU.EFI`。Linux 版还需自行准备 GRUB 所引用的配置和系统文件。macOS 版会按本机容量调整 Apple 设备树，并在 `manifest.json` 的 `memory_args` 中列出启动参数变化。请核对 [XNU 默认项和启动参数](docs/MENU_CONFIG.md#macos-的-unixnutoml)。不使用关机充电时可同时省略两个 ADSP 参数，此时不会打包充电固件和返回记录。合并到已有 ESP 时，旧文件仍会保留。
+将 `ESP/` 的内容放到分区根目录，使菜单路径为 `/EFI/TB710FU/MENU.EFI`。Linux 版还需自行准备 GRUB 所引用的配置和系统文件。macOS 版会按本机容量调整 Apple 设备树，并在 `manifest.json` 的 `memory_args` 中列出启动参数变化。请核对 [XNU 默认项和启动参数](docs/MENU_CONFIG.md#macos-的-unixnutoml)。不使用关机充电及菜单电量计时可同时省略两个 ADSP 参数，此时不会打包充电固件和重试记录。合并到已有 ESP 时，旧文件仍会保留。
 
 ## 关机充电与返回菜单
 
-1. 关机插线后，固件复核启动原因和 USB 供电。符合条件时先显示 **5 秒**可操作菜单，按键、触摸或串口输入可取消。正常系统倒计时独立配置。
-2. 进入充电页面后，由 ADSP 固件负责 Type-C/PD 协商。页面通过 GLINK 读取电量计、充电状态和适配器类型，取代旧版 `battery.cap` 能量积分估算。优先显示 USB 输入功率，必要时显示标有“电池”的净充电功率，缺少有效数据时显示 `-- W`。PD 标志不代表特定瓦数。
-3. 短按电源可唤醒屏幕。**按任一音量键或长按电源约 2 秒**可退出充电。初始化过 ADSP 后会冷复位，预置的 `STATE/MENU.RTN` 让下次启动暂停在菜单，消费后恢复正常。
-4. **拔线关机**要求 USB 曾经在线，随后连续收到至少 3 次有效离线报告，持续至少 4 秒，且最新有效状态未提示仍在充电。启动时暂时离线、通信超时或单次读数失败均不足以触发关机。
+**退出充电页无需重启。** 普通菜单、硬件信息页和充电页共用 ADSP 电量计。顶栏的 `~` 表示电压估算，`--%` 表示暂无有效读数。PD 表示适配器类型，功率按实际来源标注 USB 输入或电池净充入。
+
+1. **首屏初始化，接线时从菜单可操作起倒计时 3 秒。** 首屏保持原画面，等本次电量通道收到有效百分比。接电脑 USB 或充电器时，倒计时结束后通过 ADSP 重新确认 USB 在线，再进入关机充电。首次按键或触摸只取消倒计时，松开后再选系统。串口输入也能取消。未接线时沿用系统倒计时和槽位保护。初始化超时或失败时保留手动菜单。
+2. 充电页中短按电源可唤醒屏幕。**按任一音量键或长按电源约 2 秒**回到菜单，自动启动暂停。松手后再选系统。返回时保留 ADSP 和 PD 会话，无需写入 ESP。
+3. **仅在充电页拔线关机**。USB 必须曾经在线，随后连续至少 3 次有效离线报告，持续至少 4 秒，且最新有效状态未提示仍在充电。回到菜单后拔线只更新状态。
+4. 启动 Android、macOS 或 Linux 前先关闭 ADSP。会话已就绪且关停检查通过时直接交接。若硬件已启动却未获得本次电量回复、关停失败或清理失败，验证 `MENU.RTN` 中的选择后显示约 2.2 秒的提示，再冷复位。重试跳过 ADSP 和所有倒计时，只尝试所选系统一次。记录未写好时留在菜单。
 
 [菜单与充电细节](docs/MENU_CONFIG.md) · [ADC5 采样](docs/PMIC_ADC.md) · [A 槽试启动与维护](docs/BOOT_TARGETS.md)
 
 ## 历史验证与来源
 
-12 GiB、原厂 .470 的集成版曾验证 Android 交接、macOS 启动、关机插线、PD 和功率显示、双路背光熄灭与唤醒、冷复位后暂停菜单。历史 8 GiB 的 Android + Linux 和关机 PD 实测见 [#8](https://github.com/limingerf/unixnu-tb710uefi/pull/8)。这些记录对应各自版本。当前四种构建的离线检查不覆盖所有设备的实机启动、拔线关机或充电峰值。
+12 GiB、A 槽、原厂 .470 引导文件的设备上，已分轮验证充电页退出后直接回菜单并进入 macOS、独立充电器下显示 PD、退出后进入 Android。电量取自当前 ADSP 会话，未做全电量区间的误差标定。8 GiB 设备早期的 Android + Linux 和关机 PD 实测见 [#8](https://github.com/limingerf/unixnu-tb710uefi/pull/8)。四种构建的离线检查不能替代各机型上的启动、拔线关机或峰值功率测试。
 
 - 感谢 Rayalexs 在 [#4](https://github.com/limingerf/unixnu-tb710uefi/pull/4)、[#5](https://github.com/limingerf/unixnu-tb710uefi/pull/5) 和 [#8](https://github.com/limingerf/unixnu-tb710uefi/pull/8) 中提供的单槽 ESP 和 ADSP 充电工作。电量计与菜单改进见 [#7](https://github.com/limingerf/unixnu-tb710uefi/issues/7) 及 [充电优化 PR](https://github.com/Rayalexs/tb710uefi/pull/1)。SMEM 和 GLINK 适配自 [UniXNU-tb710fu](https://github.com/limingerf/UniXNU-tb710fu/tree/a5a040f2e88b02248a1cbfa9b6ed96a29e631d82/package/Tb710fuAdsp)。
 - 保留[早期单槽实现记录](docs/SINGLE-SLOT-ESP-BOOT.md)及[旧双槽 A/B 实测](docs/DUAL-SLOT-ROUNDTRIP.md)。旧版切槽和回票流程仅适用于对应历史固件。

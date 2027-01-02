@@ -197,14 +197,15 @@ TbAblIntent (
 typedef enum {
   TbMenuNormal,        // normal slot and timeout policy
   TbMenuHold,          // interactive only
-  TbMenuChargeWindow   // interactive, then verify VBUS again before the DSP
+  TbMenuChargeWindow   // interactive, then confirm online through the live gauge
 } TB_MENU_PATH;
 
-#define TB_CHARGE_WINDOW_MS  5000U
+#define TB_CHARGE_WINDOW_MS  3000U
+#define TB_CHARGE_PROBE_MS    650U
+#define TB_GAUGE_INIT_MS     5000U
 #define TB_CHARGE_DIM_MS    15000U
 
-// Voltage is positive evidence only. Zero, an ADC error or a transient
-// during cable negotiation must never authorize automatic OS handoff.
+// Only an in-range sample is positive evidence of input power.
 STATIC
 BOOLEAN
 TbVbusPresent (IN UINT32 Millivolts)
@@ -212,17 +213,10 @@ TbVbusPresent (IN UINT32 Millivolts)
   return (Millivolts >= 4000U) && (Millivolts <= 22000U);
 }
 
-// A bad ABL handoff cannot authorize OS boot. It also occurs on real
-// cable starts. Require the independent PON hint and two settled voltage
-// checks before entering the charger. Conflicting valid requests pause.
-STATIC
-BOOLEAN
-TbChargeCandidate (IN TB_BOOT_INTENT Intent)
-{
-  return (Intent == TbBootKeepCharger) || (Intent == TbBootUnspecified) ||
-         (Intent == TbBootInvalid);
-}
-
+// A warm reboot with a PC cable can lack a charger PON or explicitly ask
+// for normal boot. Always let a fresh VBUS reading open the 3 s window.
+// A missing sample can only trigger retries, never an automatic OS boot.
+// Return records take priority so a failed DSP stop cannot loop on USB.
 STATIC
 TB_MENU_PATH
 TbMenuPath (
@@ -235,16 +229,13 @@ TbMenuPath (
   if (Requested) {
     return TbMenuHold;
   }
-  if (!ChargerPon || (Intent == TbBootNormal)) {
-    return TbMenuNormal;
-  }
-  // A verified ABL cable request can open the picker while the ADC is
-  // starting. This never authorizes the charger without two good readings.
-  if (((Intent == TbBootKeepCharger) && (UsbMv == 0xFFFFFFFFU)) ||
-      (TbChargeCandidate (Intent) && TbVbusPresent (UsbMv))) {
+  if (TbVbusPresent (UsbMv) || (UsbMv == 0xFFFFFFFFU)) {
     return TbMenuChargeWindow;
   }
-  return TbMenuHold;
+  if ((UsbMv > 22000U) || (ChargerPon && (Intent != TbBootNormal))) {
+    return TbMenuHold;
+  }
+  return TbMenuNormal;
 }
 
 #endif
