@@ -214,12 +214,14 @@ TbVbusPresent (IN UINT32 Millivolts)
 }
 
 // A warm reboot with a PC cable can lack a charger PON or explicitly ask
-// for normal boot. Always let a fresh VBUS reading open the 3 s window.
-// A missing sample can only trigger retries, never an automatic OS boot.
-// Return records take priority so a failed DSP stop cannot loop on USB.
+// for normal boot. Always let a fresh VBUS reading open the 3 s window when
+// off-mode charging is enabled. When off-mode charging is disabled by menu
+// configuration, skip charger detection so cable-attached boots follow the
+// normal OS auto-boot path. Return records still take priority either way.
 STATIC
 TB_MENU_PATH
-TbMenuPath (
+TbMenuPathWithCharger (
+  IN BOOLEAN        ChargerEnabled,
   IN BOOLEAN        ChargerPon,
   IN BOOLEAN        Requested,
   IN TB_BOOT_INTENT Intent,
@@ -228,6 +230,9 @@ TbMenuPath (
 {
   if (Requested) {
     return TbMenuHold;
+  }
+  if (!ChargerEnabled) {
+    return TbMenuNormal;
   }
   if (TbVbusPresent (UsbMv) || (UsbMv == 0xFFFFFFFFU)) {
     return TbMenuChargeWindow;

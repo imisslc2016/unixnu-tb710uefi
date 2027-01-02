@@ -18,6 +18,10 @@
 #define CopyMem memcpy
 #include "../Platform/Lenovo/tb710fuPkg/Applications/Tb710fuMenu/Tb710fuChargerBoot.h"
 
+static TB_MENU_PATH TbMenuPath(int pon, int once, TB_BOOT_INTENT abl, uint32_t mv) {
+    return TbMenuPathWithCharger(TRUE, pon, once, abl, mv);
+}
+
 static int explicit_boot(const char *s, size_t n, TB_BOOT_INTENT config) {
     return TbAblIntent(s,n,config)==TbBootNormal;
 }
@@ -86,6 +90,11 @@ int main(void) {
             assert((path==TbMenuChargeWindow)==window);
             assert((path==TbMenuHold)==(!window && !normal));
             assert(path==TbMenuNormal || path==TbMenuHold || path==TbMenuChargeWindow);
+            assert(TbMenuPathWithCharger(TRUE,pon,once,(TB_BOOT_INTENT)abl,mv)==path);
+            // When off-mode charging is disabled, cable/PON never open the
+            // charger window or hold the menu; only a pending return request holds.
+            TB_MENU_PATH off=TbMenuPathWithCharger(FALSE,pon,once,(TB_BOOT_INTENT)abl,mv);
+            assert(off==(once ? TbMenuHold : TbMenuNormal));
             ++cases;
           }
     assert(TbAblIntent("androidboot.mode=charger",25,TbBootNormal)==TbBootConflict);

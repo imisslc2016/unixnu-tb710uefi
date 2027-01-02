@@ -8,7 +8,7 @@
 | macOS 版 | 通过 `TBMEM.EFI` 启动 `\EFI\UniXNU\unixnu.toml` 的默认 XNU 条目。没有 GRUB 回退 |
 | Android | 两版均使用 `\EFI\TB710FU\ANDROID.IMG` 和 ABL 交接的 DTB、initrd |
 | 所选系统返回或文件不可用 | 保持菜单，允许选择其他可用操作 |
-| 关机充电 | 在菜单里单独显示充电倒计时，不自动启动系统 |
+| 关机充电 | 默认开启，在菜单里单独显示充电倒计时；可在“高级工具 → 关机充电”关闭，关闭后插线按正常系统倒计时自动启动 |
 
 ## macOS 的 unixnu.toml
 
@@ -18,9 +18,11 @@
 
 `timeout` 为零或负数时保持菜单，正数限制在 3 到 3600 秒。配置解析、默认项或文件检查失败时停止自动启动。`[kits] autoload = false` 适合单一的 TB710FU 引导目录。Linux 版不读取这些设置。
 
-## 插电启动
+## 插电启动与关机充电开关
 
-**接电脑 USB 或充电器时，菜单可以操作后再倒计时 3 秒。** 这个时间不含首屏初始化和首次绘制。接线从 Fastboot 或系统重启也遵循此规则。按键、触摸或串口输入可取消。用按键或触摸取消后，松开再选择系统。
+**默认开启关机充电。** 接电脑 USB 或充电器时，菜单可以操作后再倒计时 3 秒。这个时间不含首屏初始化和首次绘制。接线从 Fastboot 或系统重启也遵循此规则。按键、触摸或串口输入可取消。用按键或触摸取消后，松开再选择系统。
+
+**可在“高级工具 → 关机充电”或串口命令 `charger off` / `charger on` 切换开关。** 设置保存在同一 ESP 的 `\EFI\TB710FU\STATE\MENU.CFG`（4096 字节，首尾 8 字节须相同，中间 4080 字节全零：`TBCFG001` 为开启，`TBCFG000` 为关闭；文件不存在时默认开启；文件损坏时回退开启并暂停自动启动）。关闭后，即使接电脑数据线、充电器或冷机插电开机，也不触发关机充电判定与首屏 ADSP 启动，直接按系统倒计时和槽位保护执行自动启动，便于无人值守调试。已有的一次性重试或返回菜单请求（`MENU.RTN`）仍优先执行。
 
 菜单在启动 ADSP 前实测 PM8550B 的 `USB_SNS_V_16`。每次测量丢弃切换通道后的首笔转换，完成位清零后再取第二笔。供电优先于第一级的 PON 插电标志和 ABL 启动意图。普通启动或 ABL 明确要求正常启动时，若首次低于 4 V，间隔 60 ms 再检查一次，以免电脑 USB 重新枚举时短暂掉压。
 
@@ -110,12 +112,12 @@ USB 总线复位和断开都会让 CDC 清掉设备地址、只保留 EP0。旧�
 
 ## 串口
 
-菜单输出 `ENTRY` 记录。`pon` 是充电标志，`once` 是返回菜单请求。`abl` 的 0–4 分别表示未指定、正常、充电、冲突、无效。`valid=1` 表示取到 `usb_mv` 读数，`valid=0` 表示未测量或读取失败。`path` 的 0–2 分别表示正常流程、等待选择、充电倒计时。`timeout_ms` 表示倒计时总长，0 表示无剩余计时。串口连接本身不影响判断。
+菜单输出 `ENTRY` 记录。`pon` 是充电标志，`once` 是返回菜单请求，`charger_cfg` 为关机充电开关（`1` 开启、`0` 关闭）。`abl` 的 0–4 分别表示未指定、正常、充电、冲突、无效。`valid=1` 表示取到 `usb_mv` 读数，`valid=0` 表示未测量或读取失败。`path` 的 0–2 分别表示正常流程、等待选择、充电倒计时。`timeout_ms` 表示倒计时总长，0 表示无剩余计时。串口连接本身不影响判断。
 
 `ADSP: init` 的 `dsp_ms`、`link_ms`、`soc_ms` 分别为首屏首次观测到 DSP 就绪、通信接通和本次有效电量的时刻，未观测到记为 `-1`。`wait_ms` 是首屏轮询用时。`ADSP: picker visible_ms` 表示完成菜单绘制和输入初始化的时刻，时间都从本次开始加载 ADSP 算起。交接时重复打印首屏记录，便于 USB 稍后才连上的情况。`ADSP: before stop` 的 `desc`、`link`、`sample` 分别是描述符、通道和该通道上是否收到过有效电量。`ENTRY: fresh USB online` 表示到期复查通过，`usb_mv` 始终保留最初的 ADC 样本。
 
 `CHARGER` 记录中，`gauge=101` 表示电量未知，`pd=1` 表示识别到 PD 类型。`power=0/1/2` 依次代表未知、USB 输入、电池净充电。`tenths=95` 表示 9.5 W。`CHARGER: live return to picker` 表示原地回菜单。`ADSP: handoff clean` 表示允许直接交接，`ADSP: stop failed=` 标出失败阶段。只有 `one-shot verified` 后才会尝试复位，下一次用 `ENTRY: retry` 核对目标。
 
-`boot` 执行编译选定的第二系统。macOS 版还接受 `macos`、`xnu`，Linux 版接受 `linux`。`android` 进入安卓交接。`slot` 和 `diag` 为只读诊断。维护命令见[启动目标](BOOT_TARGETS.md)。
+`boot` 执行编译选定的第二系统。macOS 版还接受 `macos`、`xnu`，Linux 版接受 `linux`。`android` 进入安卓交接。`charger` 查看关机充电开关，`charger on` / `charger off` 切换并持久化。`slot` 和 `diag` 为只读诊断。维护命令见[启动目标](BOOT_TARGETS.md)。
 
 旧的固件配置菜单记录见[上游原文](https://github.com/limingerf/unixnu-tb710uefi/blob/76d7a530c90ce948c91e8deb050ccaf1cfb53942/docs/MENU_CONFIG.md)。
