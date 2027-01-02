@@ -213,11 +213,12 @@ TbVbusPresent (IN UINT32 Millivolts)
   return (Millivolts >= 4000U) && (Millivolts <= 22000U);
 }
 
-// A warm reboot with a PC cable can lack a charger PON or explicitly ask
-// for normal boot. Always let a fresh VBUS reading open the 3 s window when
-// off-mode charging is enabled. When off-mode charging is disabled by menu
-// configuration, skip charger detection so cable-attached boots follow the
-// normal OS auto-boot path. Return records still take priority either way.
+// Only a charger-triggered power-on (ChargerPon == TRUE) without an explicit
+// normal boot request from ABL may enter off-mode charging, and only when the
+// persistent menu option enables off-mode charging. Warm resets (macOS,
+// Android, EDL/Firehose) and power-key boots leave ChargerPon FALSE (or ABL
+// normal) and must follow the normal OS boot policy even when a USB cable is
+// connected. Return records still take priority either way.
 STATIC
 TB_MENU_PATH
 TbMenuPathWithCharger (
@@ -231,16 +232,13 @@ TbMenuPathWithCharger (
   if (Requested) {
     return TbMenuHold;
   }
-  if (!ChargerEnabled) {
+  if (!ChargerEnabled || !ChargerPon || (Intent == TbBootNormal)) {
     return TbMenuNormal;
   }
   if (TbVbusPresent (UsbMv) || (UsbMv == 0xFFFFFFFFU)) {
     return TbMenuChargeWindow;
   }
-  if ((UsbMv > 22000U) || (ChargerPon && (Intent != TbBootNormal))) {
-    return TbMenuHold;
-  }
-  return TbMenuNormal;
+  return TbMenuHold;
 }
 
 #endif
