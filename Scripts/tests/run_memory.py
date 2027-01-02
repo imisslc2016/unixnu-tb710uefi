@@ -38,11 +38,9 @@ def memory_exe(edk,driver,work,env,compiler):
 
 def android_test(edk,unixnu,work,env,compiler,ram,image):
     source=(MENU/'Tb710fuMenu.c').read_text(encoding='utf8')
-    a=source.index('STATIC\nBOOLEAN\nStockAndroidImage')
-    a_end=source.index('\n}',source.index('LoadEspAndroidImage (',a))+2
-    b_start=source.index('STATIC\nEFI_STATUS\nBootAndroidHandoff (',a_end)
-    b=source.index('\n}',b_start)+2
-    (work/'android.inc').write_text(source[a:a_end]+'\n\n'+source[b_start:b]+'\n',encoding='utf8')
+    a=source.index('STATIC\nEFI_STATUS\nLoadEspAndroidImage')
+    b=source.index('\n}',source.index('BootAndroidHandoff (',a))+2
+    (work/'android.inc').write_text(source[a:b]+'\n',encoding='utf8')
     exe=work/'dispatch.exe'
     subprocess.run([*flags(edk,compiler),'-I',MENU,'-I',work,'-I',unixnu/'Include',
                     '-DTB710FU_MACOS=1',f'-DTB710FU_RAM_GIB={ram}',TESTS/'test_dispatch.c','-o',exe],
@@ -51,14 +49,13 @@ def android_test(edk,unixnu,work,env,compiler,ram,image):
 
 
 def simulated_image(work):
-    # Only StockAndroidImage's two header fields and byte count. Never executed.
+    # A different build, with zero-fill sections crossing the old 36 MiB limit. Never executed.
     image = work / 'mock-android.bin'
     with image.open('xb') as f:
-        f.seek(4)
-        f.write(struct.pack('<I', 0x146FA8CA))
+        f.write(struct.pack('<IIQQ', 0xfa405a4d, 0x148e47ff, 0, 0x2470000))
         f.seek(56)
         f.write(b'ARM\x64')
-        f.truncate(0x21FBA00)
+        f.truncate(0x23bd040)
     return image
 
 

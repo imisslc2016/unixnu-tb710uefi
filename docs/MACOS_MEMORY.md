@@ -13,7 +13,7 @@
 | 8 GiB | `0x880000000–0xA00000000` | `0xA00000000` | `0x180000000` |
 | 12 GiB | `0x880000000–0xB00000000` | `0xAEF600000` | `0x26F600000` |
 
-Python 3.11 或以上。在源码树中使用本次构建的同档应用和 `profile.json`。如使用离线更新包，可在解压目录运行第二条。`--source` 指向已有 ESP 的文件夹副本，目录下直接有 `EFI`。两条命令任选其一。
+Python 3.11 或以上。在源码树中使用本次构建的同档应用和 `profile.json`。如使用离线更新包，请保留同版的 `tb710fu_android.py` 和 `tb710fu_memory.py`，在解压目录运行第二条。`--source` 指向已有 ESP 的文件夹副本，目录下直接有 `EFI`。两条命令任选其一。
 
 ```sh
 python -B Scripts/stage_memory_update.py --source old-esp --firmware Artifacts/macos-esp-8gb --output new-8
@@ -39,7 +39,7 @@ python -B stage_memory_update.py --source old-esp --output new-8
 
 ## 离线复核
 
-使用打好补丁的源目录、Clang 和 Python 3.11+。macOS 构建工作流会在主机上检查两档内存和 Android 分流。默认测试在临时目录生成只有长度与头部字段的模拟文件，不执行 Android 代码。可额外指定 `--android /path/to/ANDROID.IMG` 以本机原厂内核进行相同检查。保留区变化、晚分配、溢出和拒绝路径均在模拟的 EFI 服务上验证。
+使用打好补丁的源目录、Clang 和 Python 3.11+。macOS 构建工作流会在主机上检查两档内存和 Android 分流。默认测试在临时目录生成只有长度与头部字段的模拟文件，不执行 Android 代码。可额外指定 `--android /path/to/ANDROID.IMG` 以本机提取的原厂或自定义内核进行相同检查。保留区变化、晚分配、溢出和拒绝路径均在模拟的 EFI 服务上验证。
 
 ```sh
 python -B Scripts/tests/run_memory.py --edk /path/to/Mu_Basecore --driver /path/to/DarwinBootPkg/Driver --unixnu /path/to/UniXNUPkg

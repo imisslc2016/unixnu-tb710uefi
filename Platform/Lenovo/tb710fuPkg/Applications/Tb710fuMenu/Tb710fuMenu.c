@@ -10,6 +10,7 @@
 
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
 #include <Library/DebugLib.h>
 #include <Library/FdtLib.h>
 #include <Library/IoLib.h>
@@ -831,7 +832,7 @@ CheckAndroidSlotA (
   VOID
   )
 {
-  /* The ESP route needs both the ABL DTB and the stock ARM64 Image. */
+  /* The ESP route needs both the ABL DTB and the ESP ARM64 Image. */
   if (!mAndroidHandoffReady) {
     ShowToastAndWait (L"安卓不可用", UI_COLOR_DANGER, 2200);
     return FALSE;
@@ -1474,59 +1475,74 @@ BootDefaultSystem (VOID)
 }
 
 STATIC
-BOOLEAN
-StockAndroidImage (
-  CONST UINT32 *Head,
-  UINTN        Bytes
-  )
-{
-  // Raw ARM64 Image from the same Android build as the vendor DTB/initrd.
-  // Match the upstream image or the 12 GiB ZUXOS 470 backup. Never treat
-  // an Android boot container or a truncated file as an executable image.
-  if ((Bytes < 0x40) || (Bytes > TB_ANDROID_LOAD_MAX) || (Head[0x38 / 4] != 0x644D5241U)) {
-    return FALSE;
-  }
-  // Accept any valid ARM64 Linux Image whose +4 entry is an unconditional branch (B <imm26>),
-  // including stock ZUXOS builds and KernelSU/Magisk-patched boot kernels.
-  return ((Head[1] & 0xFC000000U) == 0x14000000U);
-}
-
-STATIC
 EFI_STATUS
 LoadEspAndroidImage (
-  OUT UINT64 *Entry
+  OUT UINT64  *Entry,
+  OUT UINT64  *ImageBytes,
+  OUT UINTN   *Pages
   )
 {
-  EFI_FILE_PROTOCOL *File;
-  UINT64 Bytes;
-  UINTN Size;
-  EFI_STATUS Status;
-  EFI_PHYSICAL_ADDRESS Base = TB_ANDROID_LOAD_ADDR;
-  CONST UINT32 *Head = (CONST UINT32 *)(UINTN)TB_ANDROID_LOAD_ADDR;
+  EFI_FILE_PROTOCOL     *File;
+  EFI_PHYSICAL_ADDRESS  Base = TB_ANDROID_LOAD_ADDR;
+  UINT32                Head[16];
+  UINT64                Bytes;
+  UINTN                 Size;
+  UINTN                 Offset;
+  UINTN                 Span;
+  EFI_STATUS            Status;
+  BOOLEAN               Legacy = (TB_REQUEST->Base != TB_ANDROID_LOAD_ADDR);
 
   Status = Tb710fuOpenPayload (mBootVolume, TB_ANDROID_PATH, &File, &Bytes);
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  if ((Bytes < 0x40) || (Bytes > TB_ANDROID_LOAD_MAX)) {
+
+  // Read the header once. Reserve the full memory footprint before copying
+  // anything to RAM_Low0, including space not present in the file (BSS).
+  if ((Bytes < sizeof (Head)) || (Bytes > TB_ANDROID_LOAD_MAX)) {
     File->Close (File);
     return EFI_BAD_BUFFER_SIZE;
   }
-  // RAM_Low0 is conventional memory. A failed macOS/GRUB attempt may
-  // have allocated pages here. Reserve the handoff range before copying.
-  Status = gBS->AllocatePages (AllocateAddress, EfiLoaderData, EFI_SIZE_TO_PAGES (TB_ANDROID_LOAD_MAX), &Base);
+  Size = sizeof (Head);
+  Status = File->Read (File, &Size, Head);
+  if (EFI_ERROR (Status) || (Size != sizeof (Head)) ||
+      !TbAndroidImageLayout (Head, Bytes, &Offset, &Span)) {
+    File->Close (File);
+    return EFI_LOAD_ERROR;
+  }
+  if (Legacy && (Offset != 4)) {
+    File->Close (File);
+    return EFI_UNSUPPORTED;
+  }
+  if (!TbAndroidRangesFit (TB_HANDOFF->Dtb, TB_HANDOFF->DtbBytes,
+                           TB_HANDOFF->InitrdStart, TB_HANDOFF->InitrdEnd, Span)) {
+    File->Close (File);
+    return EFI_BAD_BUFFER_SIZE;
+  }
+
+  *Pages = EFI_SIZE_TO_PAGES (Span);
+  Status = gBS->AllocatePages (AllocateAddress, EfiLoaderData, *Pages, &Base);
   if (EFI_ERROR (Status)) {
     File->Close (File);
     return Status;
   }
-  Size = (UINTN)Bytes;
-  Status = File->Read (File, &Size, (VOID *)(UINTN)TB_ANDROID_LOAD_ADDR);
+  CopyMem ((VOID *)(UINTN)Base, Head, sizeof (Head));
+  Size = (UINTN)Bytes - sizeof (Head);
+  Status = File->Read (File, &Size, (VOID *)(UINTN)(Base + sizeof (Head)));
   File->Close (File);
-  if (EFI_ERROR (Status) || (Size != Bytes) || !StockAndroidImage (Head, Size)) {
-    gBS->FreePages (Base, EFI_SIZE_TO_PAGES (TB_ANDROID_LOAD_MAX));
+  if (EFI_ERROR (Status) || (Size != Bytes - sizeof (Head))) {
+    gBS->FreePages (Base, *Pages);
     return EFI_LOAD_ERROR;
   }
-  *Entry = TB_ANDROID_LOAD_ADDR + 4;
+
+  // An installed v1 launcher only cleans the first 36 MiB. The allocated
+  // tail is immutable from here until the launcher disables the MMU.
+  if (Legacy && (Span > TB_ANDROID_LEGACY_BYTES)) {
+    WriteBackDataCacheRange ((VOID *)(UINTN)(Base + TB_ANDROID_LEGACY_BYTES),
+                             Span - TB_ANDROID_LEGACY_BYTES);
+  }
+  *Entry = Base + Offset;
+  *ImageBytes = Bytes;
   return EFI_SUCCESS;
 }
 
@@ -1701,7 +1717,7 @@ QuiesceAndroidUsb (VOID)
 
 /** Request direct Android handoff from the first-stage MenuLauncher in boot_a.
   MENU.EFI runs from ESP-allocated memory; the actual MMU/cache teardown and
-  branch into the stock Android kernel must execute from boot_a's identity-mapped
+  branch into the Android kernel must execute from boot_a's identity-mapped
   FD (same environment as the proven in-FD menu). Publish the request and return.
 **/
 STATIC
@@ -1710,21 +1726,30 @@ BootAndroidHandoff (
   VOID
   )
 {
-  UINT64  Entry = 0;
-  UINT64  Dtb = TB_HANDOFF->Dtb;
-  CONST CHAR16 *UsbError;
+  UINT64        Entry = 0;
+  UINT64        Dtb = TB_HANDOFF->Dtb;
+  UINT64        ImageBytes;
+  UINTN         Pages;
+  EFI_STATUS    Status;
+  CONST CHAR16  *UsbError;
 
   if (!TbAndroidRangesValid (Dtb, TB_HANDOFF->DtbBytes, TB_HANDOFF->InitrdStart, TB_HANDOFF->InitrdEnd)) {
     ShowToastAndWait (L"安卓不可用", UI_COLOR_DANGER, 2500);
     return EFI_NOT_FOUND;
   }
-  if (EFI_ERROR (LoadEspAndroidImage (&Entry))) {
-    ShowToastAndWait (L"安卓不可用", UI_COLOR_DANGER, 2500);
-    return EFI_NOT_FOUND;
+  Status = LoadEspAndroidImage (&Entry, &ImageBytes, &Pages);
+  if (EFI_ERROR (Status)) {
+    CHAR8 Msg[80];
+
+    AsciiSPrint (Msg, sizeof (Msg), "ANDROID: ANDROID.IMG load failed: %r\r\n", Status);
+    SerialPrint (Msg);
+    ShowToastAndWait ((Status == EFI_UNSUPPORTED) ? L"Android +0 · 请检查 UEFI" :
+                      L"请检查 ANDROID.IMG", UI_COLOR_DANGER, 2500);
+    return Status;
   }
 
   if (!PrepareHandoff (TbReturnAndroid)) {
-    gBS->FreePages (TB_ANDROID_LOAD_ADDR, EFI_SIZE_TO_PAGES (TB_ANDROID_LOAD_MAX));
+    gBS->FreePages (TB_ANDROID_LOAD_ADDR, Pages);
     return EFI_ABORTED;
   }
   {
@@ -1737,9 +1762,12 @@ BootAndroidHandoff (
   }
   UsbError = QuiesceAndroidUsb ();
   if (UsbError != NULL) {
-    gBS->FreePages (TB_ANDROID_LOAD_ADDR, EFI_SIZE_TO_PAGES (TB_ANDROID_LOAD_MAX));
+    gBS->FreePages (TB_ANDROID_LOAD_ADDR, Pages);
     ShowToastAndWait (UsbError, UI_COLOR_DANGER, 3000);
     return EFI_DEVICE_ERROR;
+  }
+  if (TB_REQUEST->Base == TB_ANDROID_LOAD_ADDR) {
+    TB_REQUEST->ImageBytes = ImageBytes;
   }
   TB_REQUEST->Entry = Entry;
   TB_REQUEST->Dtb   = Dtb;

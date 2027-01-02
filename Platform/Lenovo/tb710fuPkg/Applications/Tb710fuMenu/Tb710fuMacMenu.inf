@@ -34,6 +34,7 @@
   UniXNULib
   BaseLib
   BaseMemoryLib
+  CacheMaintenanceLib
   DebugLib
   DevicePathLib
   DxeServicesTableLib

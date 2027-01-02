@@ -1,6 +1,6 @@
 # UniXNU · TB710FU UEFI
 
-联想小新 Pad Pro GT（TB710FU，SM8650Q-AB）的单槽双系统固件。**保留原厂 Android，编译时在 macOS 和 Linux 中二选一。** 开机时，用户可以在 Android 和编入固件的另一套系统之间选择。切换系统不需要切换 A/B 槽。
+联想小新 Pad Pro GT（TB710FU，SM8650Q-AB）的单槽双系统固件。**保留 Android，编译时在 macOS 和 Linux 中二选一。** 开机时，用户可以在 Android 和编入固件的另一套系统之间选择。切换系统不需要切换 A/B 槽。
 
 [当前状态](#当前状态) · [编译固件](#编译固件) · [自行划分分区](docs/ESP_PARTITIONING.md) · [macOS 动态内存](docs/MACOS_MEMORY.md) · [准备启动文件](#准备启动文件) · [启动与充电](docs/MENU_CONFIG.md) · [启动目标和维护命令](docs/BOOT_TARGETS.md)
 
@@ -13,7 +13,7 @@
 | Android + macOS | `TB710FU_OS=macos` | `macos-esp-8gb` | `macos-esp-12gb` |
 | Android + Linux | `TB710FU_OS=linux` | `linux-esp-8gb` | `linux-esp-12gb` |
 
-- **Android** 使用与本机 `vendor_boot_a`、`init_boot_a`、`dtbo_a` 匹配的原厂内核。菜单选择 Android 后由驻留固件完成交接。
+- **Android** 使用与本机 `vendor_boot_a`、`init_boot_a`、`dtbo_a` 匹配的原厂或自定义 ARM64 内核。菜单按镜像结构检查入口和可用内存，无需登记 ROM 版本、Root 管理器或内核摘要。
 - **macOS** 通过同一 ESP 上的 `TBMEM.EFI` 读取 UniXNU 配置，按本次启动的可用范围筛选内存，再由 DarwinBoot 加载内核。支持 16 KiB 页、32 MiB 加载对齐及 LZMA 预链接内核。
 - **Linux** 从同一 ESP 启动 ARM64 GRUB。Linux 内核、initrd、设备树及根文件系统的位置由 GRUB 和发行版配置决定。
 
@@ -22,7 +22,7 @@
 ## 当前状态
 
 - **macOS**　12 GiB 设备已使用原有 A 槽固件和更新后的 ESP 启动。16 KiB 页、32 MiB 加载对齐，实测可用内存约 10.77 GiB。每次启动按实际空闲区间计算。Metal 短任务偶有耗时波动，仍在观察。详见[内存交接与实测记录](docs/MACOS_MEMORY.md)。
-- **Android**　选择 Android 时直接交接原厂内核，跳过 `TBMEM.EFI`。12 GiB 设备已进入 Android 17 并解锁。
+- **Android**　选择 Android 时直接交接 ESP 上的内核，跳过 `TBMEM.EFI`。12 GiB 设备此前已用原厂内核进入 Android 17 并解锁。自定义内核的交接仅完成离线验证。
 - **关机充电**　退出充电页直接回到可操作的菜单，保留 PD 会话和实时电量。接线自动进入充电页的倒计时从菜单可操作时开始，持续 3 秒。
 - **构建验证**　两种系统组合各有 8 GiB、12 GiB 两个版本，均通过编译和离线打包。8 GiB 的动态映射和本次 Linux 构建尚待实机验证。
 
@@ -50,7 +50,7 @@ TB710FU_OS=linux TB710FU_RAM_GIB=12 bash Scripts/build.sh
 
 ### 已有 ESP 时如何更新
 
-如果已经使用 [#6](https://github.com/limingerf/unixnu-tb710uefi/pull/6) 的 A 槽固件和配套 ESP，只更新本次菜单功能时，先备份原 ESP，再在副本中替换同一系统组合、同一内存容量的 `EFI/TB710FU/MENU.EFI`。保留原配的 `ADSP.MBN`、`ADSP_DTB.MBN` 和 `STATE/MENU.RTN`。不用更换 Android 内核或重写 `boot_a`。缺少充电文件时，请按下方打包说明准备。
+如果已经使用 [#6](https://github.com/limingerf/unixnu-tb710uefi/pull/6) 的 A 槽固件和配套 ESP，继续使用原有 `+4` 入口的 Android 内核且只更新菜单时，先备份原 ESP，再在副本中替换同一系统组合、同一内存容量的 `EFI/TB710FU/MENU.EFI`。保留原配的 `ADSP.MBN`、`ADSP_DTB.MBN` 和 `STATE/MENU.RTN`。无需更换 Android 内核或重写 `boot_a`。若要改用其他内核，请先核对[入口与固件要求](#更换-android-内核)。缺少充电文件时，请按下方打包说明准备。
 
 如需同时更新 macOS 动态内存支持，已有匹配的 A 槽固件和 16 KiB 预链接环境时，可按[四文件更新步骤](docs/MACOS_MEMORY.md)从原 ESP 的副本生成增量。两种容量共用动态筛选逻辑，仍须保留本机的早期内存表、菜单规格和 Apple 设备树。校验失败时，在退出 EFI 启动服务前返回菜单。
 
@@ -61,14 +61,14 @@ TB710FU_OS=linux TB710FU_RAM_GIB=12 bash Scripts/build.sh
 | 区域 | 存放内容 |
 | --- | --- |
 | 原有 Android 分区 | 保留原系统和用户数据。`boot_a` 用作第一级固件容器 |
-| LUN0 上的 FAT32 ESP | 菜单、原厂 Android Image、可选充电固件和所选系统的引导文件 |
+| LUN0 上的 FAT32 ESP | 菜单、Android Image、可选充电固件和所选系统的引导文件 |
 | macOS 的 `unixnu` 或 Linux 根分区 | 按所选系统和数据量规划。macOS 的持久化 Data 还要与内核启动参数匹配 |
 
 [分区指南](docs/ESP_PARTITIONING.md)给出了检查命令、可用空间计算、新建 ESP 的步骤以及已有 `unixnu` 的迁移示例。分区号和起止扇区由本机决定。缩短已有数据分区前，须核对文件系统和持久化数据实际占用范围。
 
 ## 准备启动文件
 
-[离线打包工具](Scripts/prepare_esp.py)读取本机原厂 Android v4 `boot_a.img` 备份，提取原厂 ARM64 Image，并生成新的未签名启动容器。下面的示例使用 12 GiB 版本。请将变量指向自己的文件，输出目录须为新目录。
+[离线打包工具](Scripts/prepare_esp.py)用本机原厂 Android v4 `boot_a.img` 备份作为第一级启动容器的模板。默认从该备份提取 Android 内核，也可以[单独指定内核](#更换-android-内核)。下面的示例使用 12 GiB 版本。请将变量指向自己的文件，输出目录须为新目录。
 
 | 变量 | 本地输入 |
 | --- | --- |
@@ -103,7 +103,7 @@ ESP/
     ├── TB710FU/
     │   ├── MENU.EFI                  两版共有
     │   ├── TBMEM.EFI                 仅 macOS，动态内存交接
-    │   ├── ANDROID.IMG               原厂 Image，不含 Android boot 头
+    │   ├── ANDROID.IMG               未压缩的 ARM64 Image，不含 boot 头
     │   ├── ADSP.MBN                  菜单电量计和关机 PD 充电
     │   ├── ADSP_DTB.MBN              与 ADSP.MBN 配套
     │   └── STATE/MENU.RTN            ADSP 停止失败时记住一次启动选择
@@ -120,6 +120,21 @@ ESP/
 ```
 
 将 `ESP/` 的内容放到分区根目录，使菜单路径为 `/EFI/TB710FU/MENU.EFI`。Linux 版还需自行准备 GRUB 所引用的配置和系统文件。macOS 版会按本机容量调整 Apple 设备树，并在 `manifest.json` 的 `memory_args` 中列出启动参数变化。请核对 [XNU 默认项和启动参数](docs/MENU_CONFIG.md#macos-的-unixnutoml)。不使用关机充电及菜单电量计时可同时省略两个 ADSP 参数，此时不会打包充电固件和重试记录。合并到已有 ESP 时，旧文件仍会保留。
+
+## 更换 Android 内核
+
+已经使用单槽 ESP 时，先确认改动落在哪个文件。**只修改了 `init_boot_a`、内核本身没变时，无需更换 `ANDROID.IMG`。** 更换内核或刷入包含新内核的 ROM 时，需同步 ESP 上的内核。Root 管理器的名字无法判断内核是否改变。
+
+- **首次打包**可以在上面任一命令中加 `--android-kernel "$PRIVATE/patched-boot.img"`。保留 `--stock-boot` 作为本机 v4 模板。新参数只提供内核，生成的第一级固件容器不随内核改变。
+- **已有 ESP** 可以在电脑上单独提取，输出文件须尚不存在。将结果放到 ESP 副本的 `EFI/TB710FU/ANDROID.IMG`，同时使用与本机系统和内存规格匹配的新版 `MENU.EFI`。不要把完整的 `boot.img` 改名放到 ESP，也不要用它覆盖承载 UEFI 的 `boot_a`。
+
+```sh
+python3 -B Scripts/tb710fu_android.py "$PRIVATE/patched-boot.img" "$PRIVATE/ANDROID.IMG"
+```
+
+两种方式都支持从 Android boot v0–v4 提取内核，也可直接读取 `Image`、`Image.gz` 和 `Image.lz4`。仅 LZ4 需要 Python 的 `lz4` 包。工具不迁移来源镜像中的 ramdisk、启动参数或签名，也不会安装 Root。系统仍使用本机 ABL 提供的 DTB 和 initrd。
+
+工具输出的 `entry +4` 可沿用原先从 `0x90000004` 交接的单槽驻留固件。`entry +0` 还需要支持该入口的新版驻留固件。具体限制和失败处理见[Android 内核交接](docs/BOOT_TARGETS.md#android-内核交接)。
 
 ## 关机充电与返回菜单
 

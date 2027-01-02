@@ -363,11 +363,18 @@ LaunchAndroidFromRequest (
   UINT64 Entry   = TB_REQUEST->Entry;
   UINT64 Dtb     = TB_REQUEST->Dtb;
   UINT64 BaseImg = TB_REQUEST->Base;
+  UINT64 Bytes   = TB_REQUEST->ImageBytes;
+  UINTN  Offset  = 4;
+  UINTN  Span    = TB_ANDROID_LEGACY_BYTES;
 
   TB_REQUEST->Magic = 0;
-  if ((BaseImg != TB_ANDROID_LOAD_ADDR) || (Entry != BaseImg + 4) ||
+  // A v1 menu leaves ImageBytes zero. For newer menus derive the only
+  // acceptable entry and cache span again from the loaded Image.
+  if ((BaseImg != TB_ANDROID_LOAD_ADDR) ||
+      ((Bytes != 0) && !TbAndroidImageLayout ((CONST UINT32 *)(UINTN)BaseImg, Bytes, &Offset, &Span)) ||
+      (Entry != BaseImg + Offset) ||
       (Handoff->Profile != TB_MENU_PROFILE) || (Dtb != Handoff->Dtb) ||
-      !TbAndroidRangesValid (Dtb, Handoff->DtbBytes, Handoff->InitrdStart, Handoff->InitrdEnd) ||
+      !TbAndroidRangesFit (Dtb, Handoff->DtbBytes, Handoff->InitrdStart, Handoff->InitrdEnd, Span) ||
       (FdtCheckHeader ((VOID *)(UINTN)Dtb) != 0) ||
       (FdtTotalSize ((VOID *)(UINTN)Dtb) != Handoff->DtbBytes) ||
       (CalculateCrc32 ((VOID *)(UINTN)Dtb, Handoff->DtbBytes) != Handoff->DtbCrc) ||
@@ -408,7 +415,7 @@ LaunchAndroidFromRequest (
   }
 
   /* Clean this boot's actual DTB and initrd, which vary across Android builds. */
-  WriteBackDataCacheRange ((VOID *)(UINTN)BaseImg, TB_ANDROID_LOAD_MAX);
+  WriteBackDataCacheRange ((VOID *)(UINTN)BaseImg, Span);
   WriteBackDataCacheRange ((VOID *)(UINTN)Dtb, (UINTN)Handoff->DtbBytes);
   WriteBackDataCacheRange ((VOID *)(UINTN)Handoff->InitrdStart, (UINTN)(Handoff->InitrdEnd - Handoff->InitrdStart));
   ArmDataMemoryBarrier ();
@@ -437,6 +444,9 @@ UefiMain (
     MenuPonIsCharger (Log, 0x100) ? TB_CHARGER_MODE_MAGIC : 0ULL;
   /* Clear any stale Android handoff request from a previous boot cycle */
   ZeroMem (TB_REQUEST, sizeof (*TB_REQUEST));
+  // Offer the extended request before starting MENU.EFI. Older launchers
+  // clear Base to zero and accept only the code1 (+4) entry.
+  TB_REQUEST->Base = TB_ANDROID_LOAD_ADDR;
   Status = LoadEspImage (ImageHandle, L"\\EFI\\TB710FU\\MENU.EFI");
   if (TB_REQUEST->Magic == TB_ANDROID_REQ_MAGIC) {
     LaunchAndroidFromRequest (ImageHandle);
