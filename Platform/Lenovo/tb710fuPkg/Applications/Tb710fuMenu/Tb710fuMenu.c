@@ -103,6 +103,27 @@ STATIC EDGES  mLastEdges;
 STATIC VOID SerialPrint (IN CHAR8 *Text);
 STATIC VOID DoCdcTest (VOID);
 STATIC VOID ShowSystemInfoModal (VOID);
+STATIC BOOLEAN UsbCdcCore (VOID);
+STATIC BOOLEAN UsbSessionOverride (UINT32 Bits);
+STATIC CONST CHAR16 *QuiesceAndroidUsb (VOID);
+
+STATIC
+VOID
+QuiesceUsbForReset (VOID)
+{
+  CONST CHAR16  *Err;
+
+  if ((mSerial == NULL) && !UsbCdcCore ()) {
+    return;
+  }
+  Err = QuiesceAndroidUsb ();
+  if ((Err != NULL) && UsbCdcCore ()) {
+    // A reset or EDL handoff is already committed; never leave the USB2 PHY
+    // session override latched across a warm reset into PBL/9008 or Fastboot.
+    (VOID)UsbSessionOverride (0);
+  }
+  MicroSecondDelay (50000);
+}
 
 //
 // ------------------------- 底层复位与 SMC -------------------------
@@ -166,6 +187,7 @@ MenuPsciColdReset (
   )
 {
   StopGaugeForReset ();
+  QuiesceUsbForReset ();
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
   (VOID)MenuSmc4 (0x84000009ULL, 0, 0, 0, NULL);
 }
@@ -928,6 +950,7 @@ BootToEdl (
 
   ShowToastAndWait (L"EDL 已置位，正在进入 9008", UI_COLOR_OK, 800);
   StopGaugeForReset ();
+  QuiesceUsbForReset ();
   (VOID)MenuSmc4 (0xC4000012ULL, 0x80000000ULL, 1ULL, 0, NULL);
   (VOID)MenuSmc4 (0xC4000012ULL, 0x80000001ULL, 1ULL, 0, NULL);
   MenuPsciColdReset ();
@@ -1868,6 +1891,7 @@ ExecuteAction (
       return EFI_SUCCESS;
     case ACTION_SHUTDOWN:
       StopGaugeForReset ();
+      QuiesceUsbForReset ();
       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
       (VOID)MenuSmc4 (0x84000008ULL, 0, 0, 0, NULL);
       return EFI_SUCCESS;
@@ -2394,13 +2418,13 @@ UefiMain (
     ((volatile UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] = 0;
     Intent = MenuAblBootIntent (&AblFailure);
   }
-  // Always sample before starting ADSP when off-mode charging is enabled.
-  // Fastboot reboot is often classified as a normal boot even when VBUS is
-  // still present. Never let a connected cable steal a consumed OS retry or
-  // restart its charging countdown.
-  if (!MenuRequested && mChargerEnabled) {
+  // Only sample VBUS for off-mode charging when enabled and PON indicates a
+  // charger start without an explicit normal-boot intent from ABL. Warm
+  // resets (EDL/9008, macOS, Android) and power-key boots leave ChargerPon
+  // FALSE and proceed directly to the normal boot path.
+  if (!MenuRequested && mChargerEnabled && ChargerPon && (Intent != TbBootNormal)) {
     UsbMv = MenuUsbMv ();
-    if ((UsbMv == MAX_UINT32) || ((UsbMv < 4000U) && (!ChargerPon || (Intent == TbBootNormal)))) {
+    if ((UsbMv == MAX_UINT32) || (UsbMv < 4000U)) {
       // Reject a transient low while the PC port is being re-enumerated.
       // A positive result here still needs a fresh confirmation at expiry.
       gBS->Stall (60000);
@@ -2817,7 +2841,7 @@ UefiMain (
     }
     BatteryTickMs += 10U;
 
-    if (!RepeatedEntry && (ChargerPon || TbVbusPresent (UsbMv) || !mChargerEnabled) &&
+    if (!RepeatedEntry &&
                (((mBootPath == TbMenuChargeWindow) ? ElapsedMs : BatteryTickMs) >= 1500U)) {
       PrintEntry (ChargerPon, MenuRequested, Intent, UsbMv, TimeoutMs, AblFailure);
       RepeatedEntry = TRUE;

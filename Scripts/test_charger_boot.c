@@ -82,10 +82,13 @@ int main(void) {
             uint32_t mv=voltages[i];
             int valid=mv>=4000 && mv<=22000;
             TB_MENU_PATH path=TbMenuPath(pon,once,(TB_BOOT_INTENT)abl,mv);
-            // USB power wins over warm/normal or missing boot flags. With
-            // no confirmed power, a stale PON alone cannot start a system.
-            int window=!once && (valid || mv==UINT32_MAX);
-            int normal=!once && mv<4000 && (!pon || abl==TbBootNormal);
+            // Only a charger PON without an explicit normal-boot intent from
+            // ABL opens the charging window. Warm resets (EDL/9008, macOS,
+            // Android) and power-key boots have pon=0 (or abl=normal) and
+            // must follow TbMenuNormal even while a USB cable is attached.
+            int charger_boot=!once && pon && abl!=TbBootNormal;
+            int window=charger_boot && (valid || mv==UINT32_MAX);
+            int normal=!once && (!pon || abl==TbBootNormal);
             assert((path==TbMenuNormal)==normal);
             assert((path==TbMenuChargeWindow)==window);
             assert((path==TbMenuHold)==(!window && !normal));
@@ -110,17 +113,20 @@ int main(void) {
     assert(TbMenuPath(1,0,TbBootKeepCharger,0)==TbMenuHold);
     assert(TbMenuPath(1,0,TbBootKeepCharger,UINT32_MAX)==TbMenuChargeWindow);
     assert(TbMenuPath(1,0,TbBootUnspecified,UINT32_MAX)==TbMenuChargeWindow);
-    assert(TbMenuPath(1,0,TbBootNormal,5000)==TbMenuChargeWindow);
+    assert(TbMenuPath(1,0,TbBootNormal,5000)==TbMenuNormal);
     assert(TbMenuPath(1,1,TbBootNormal,5000)==TbMenuHold);
     assert(TbMenuPath(1,0,TbBootConflict,5000)==TbMenuChargeWindow);
     assert(TB_CHARGE_WINDOW_MS==3000U);
     assert(TbMenuPath(1,0,TbBootInvalid,5000)==TbMenuChargeWindow);
     assert(TbMenuPath(1,0,TbBootInvalid,0)==TbMenuHold);
     assert(TbMenuPath(1,0,TbBootInvalid,UINT32_MAX)==TbMenuChargeWindow);
-    assert(TbMenuPath(0,0,TbBootNormal,5000)==TbMenuChargeWindow);
-    assert(TbMenuPath(0,0,TbBootUnspecified,5000)==TbMenuChargeWindow);
+    // EDL/9008 reset, macOS reboot and powerkey boot with USB cable (pon=0)
+    assert(TbMenuPath(0,0,TbBootUnspecified,5226)==TbMenuNormal);
+    assert(TbMenuPath(0,0,TbBootNormal,5000)==TbMenuNormal);
+    assert(TbMenuPath(0,0,TbBootKeepCharger,5000)==TbMenuNormal);
     assert(TbMenuPath(0,1,TbBootNormal,5000)==TbMenuHold);
     assert(TbMenuPath(0,0,TbBootUnspecified,0)==TbMenuNormal);
-    assert(TbMenuPath(0,0,TbBootNormal,22001)==TbMenuHold);
+    assert(TbMenuPath(0,0,TbBootNormal,22001)==TbMenuNormal);
+    assert(TbMenuPath(1,0,TbBootUnspecified,22001)==TbMenuHold);
     printf("PASS boot intent, conflicts, bounded cmdline/bootconfig, %u power/DDR cases\n",cases);
 }
