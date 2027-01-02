@@ -16,8 +16,10 @@
 #include <Tb710fuAndroidHandoff.h>
 #include <Protocol/UniXNULoader.h>
 #include <Protocol/LoadedImage.h>
+#include <Protocol/SerialIo.h>
 #include <Guid/FileInfo.h>
 #include "Tb710fuTarget.h"
+#include "Tb710fuMenuReturn.h"
 #define CHECK(c) do {if (!(c)) {fprintf(stderr,"%d: %s\n",__LINE__,#c); exit(1);}} while(0)
 _Static_assert(TB_ANDROID_LOAD_ADDR == 0x90000000 && TB_ANDROID_LOAD_MAX == 0x2400000, "Android address");
 _Static_assert(TB_MENU_PROFILE == (0x5442373100010100ULL | TB710FU_RAM_GIB), "handoff ABI");
@@ -126,7 +128,72 @@ EFI_STATUS EFIAPI UniXNUCheckXnu(EFI_HANDLE vol,INTN *timeout) {
 #define CleanupGraphics() (++cleanups)
 #define ShowToastAndWait(...) ((void)0)
 #define UI_COLOR_DANGER 1
+static EFI_SERIAL_IO_PROTOCOL serial, *mSerial;
+static UINT32 usb_read(UINTN addr);
+static void usb_write(UINTN addr,UINT32 value);
+static BOOLEAN PrepareHandoff(TB_RETURN_STATE choice) {
+  CHECK(choice==TbReturnAndroid);
+  return TRUE;
+}
+#define MmioRead32 usb_read
+#define MmioWrite32 usb_write
+#define MicroSecondDelay(us) ((void)(us))
 #include "android.inc"
+
+// RESET and DISCONNECT can leave only EP0 enabled while RUN_STOP is still set.
+// Model one last 4-byte event that must be acknowledged before DEVCTLHLT.
+static UINT32 dctl,devten,session,pending;
+static BOOLEAN stuck;
+static EFI_TPL tpl=TPL_APPLICATION;
+static EFI_TPL EFIAPI raise_tpl(EFI_TPL next) {
+  CHECK(tpl==TPL_APPLICATION && next==TPL_NOTIFY);
+  tpl=next;
+  return TPL_APPLICATION;
+}
+static VOID EFIAPI restore_tpl(EFI_TPL old) {
+  CHECK(tpl==TPL_NOTIFY && old==TPL_APPLICATION);
+  tpl=old;
+}
+static EFI_STATUS EFIAPI poll_cdc(EFI_SERIAL_IO_PROTOCOL *self,UINT32 *flags) {
+  CHECK(self==&serial && tpl==TPL_APPLICATION);
+  *flags=EFI_SERIAL_OUTPUT_BUFFER_EMPTY;
+  return EFI_SUCCESS;
+}
+static UINT32 usb_read(UINTN addr) {
+  switch(addr) {
+    case TB_USB_BASE+0xc120: return 0x33310000;
+    case TB_USB_BASE+0xc110: return 0x2000;
+    case TB_USB_BASE+0xc408: return 0x80001000;
+    case TB_USB_DCFG: return 0;
+    case TB_USB_DALEPENA: return 3;
+    case TB_USB_HS_CTRL: return session;
+    case TB_USB_DCTL: return dctl;
+    case TB_USB_DEVTEN: return devten;
+    case TB_USB_EVENT_COUNT: return pending;
+    case TB_USB_DSTS: return !dctl && !pending && !stuck ? BIT22 : 0;
+    default: CHECK(0); return 0;
+  }
+}
+static void usb_write(UINTN addr,UINT32 value) {
+  CHECK(!request.Magic && !mAndroidHandoffRequested);
+  if(addr==TB_USB_HS_CTRL) {
+    CHECK((value & ~TB_USB_OVERRIDE)==BIT1);
+    if(!(value & TB_USB_OVERRIDE)) CHECK(usb_read(TB_USB_DSTS)==BIT22);
+    session=value;
+    return;
+  }
+  CHECK(tpl==TPL_NOTIFY);
+  switch(addr) {
+    case TB_USB_DEVTEN: CHECK(!value); devten=0; break;
+    case TB_USB_DCTL:
+      CHECK(!devten && !value);
+      if(dctl & BIT31) pending=4;
+      dctl=value;
+      break;
+    case TB_USB_EVENT_COUNT: CHECK(value==4 && pending==4); pending=0; break;
+    default: CHECK(0);
+  }
+}
 
 static void verify_android(void) {
   TB_ANDROID_HANDOFF before=handoff;
@@ -139,6 +206,33 @@ static void verify_android(void) {
   CHECK(request.Magic==TB_ANDROID_REQ_MAGIC && request.Dtb==handoff.Dtb);
   CHECK(!memcmp(android,stock,bytes) && !memcmp(&before,&handoff,sizeof(before)));
   CHECK(loads==load_before && starts==start_before);
+}
+static void verify_usb_stop(void) {
+  gBS->RaiseTPL=raise_tpl;
+  gBS->RestoreTPL=restore_tpl;
+  serial.GetControl=poll_cdc;
+  mSerial=&serial;
+  session=TB_USB_OVERRIDE|BIT1;
+  devten=0xa07;
+  dctl=BIT31;
+  verify_android();
+  CHECK(!devten && !dctl && !pending && session==BIT1 && tpl==TPL_APPLICATION);
+
+  // The resident already requested a stop. A pending event and an incomplete
+  // halt must block the Android request until a later menu selection succeeds.
+  mSerial=&serial;
+  session=TB_USB_OVERRIDE|BIT1;
+  pending=4;
+  stuck=TRUE;
+  memset(&request,0,sizeof(request));
+  mAndroidHandoffRequested=FALSE;
+  UINTN freed=free_pages,cleaned=cleanups;
+  CHECK(BootAndroidHandoff()==EFI_DEVICE_ERROR && free_pages==freed+1);
+  CHECK(!request.Magic && !mAndroidHandoffRequested && cleanups==cleaned);
+  CHECK(!pending && !mSerial && session==(TB_USB_OVERRIDE|BIT1) && tpl==TPL_APPLICATION);
+  stuck=FALSE;
+  verify_android();
+  CHECK(session==BIT1 && tpl==TPL_APPLICATION);
 }
 int main(int argc,char **argv) {
   CHECK(argc==2);
@@ -181,10 +275,13 @@ int main(int argc,char **argv) {
   fail_pages=1;CHECK(EFI_ERROR(BootAndroidHandoff()));fail_pages=0;
   corrupt=1;CHECK(EFI_ERROR(BootAndroidHandoff()));corrupt=0;
   CHECK(free_pages==1 && pages==9 && reads==9);
+  UINT64 saved_dtb=handoff.Dtb;
   handoff.Dtb=0;CHECK(EFI_ERROR(BootAndroidHandoff()));
   CHECK(!request.Magic && !mAndroidHandoffRequested && cleanups==8);
   CHECK(starts==2 && loads==3 && info_reads>=8);
-  printf("PASS %u GiB: 8 Android routes, 4 rejected Android images or handoffs, 0 Android calls into TBMEM\n",
+  handoff.Dtb=saved_dtb;
+  verify_usb_stop();
+  printf("PASS %u GiB: 8 Android routes, 4 rejected images or handoffs, EP0 halt, timeout and retry, 0 Android calls into TBMEM\n",
          TB710FU_RAM_GIB);
   free(stock);free(android);return 0;
 }
