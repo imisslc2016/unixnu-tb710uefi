@@ -8,10 +8,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import struct
 import tempfile
 import tomllib
 
+from tb710fu_android import image_layout
 from tb710fu_memory import prepare_pair, publish_stage, require
 
 MENU = Path('EFI/TB710FU/MENU.EFI')
@@ -45,11 +45,7 @@ def stage(source, firmware, output):
     original = {p:(source/p).read_bytes() for p in (MENU, CFG, ADT)}
     require(menu_ok(original[MENU],ram), 'the installed menu belongs to a different profile')
     with (source/ANDROID).open('rb') as f:
-        head = f.read(64)
-        require(len(head) == 64 and head[56:60] == b'ARM\x64' and
-                64 <= (source/ANDROID).stat().st_size <= 0x2400000 and
-                (struct.unpack_from('<I',head,4)[0] & 0xFC000000) == 0x14000000,
-                'expected an existing valid ARM64 Android Image')
+        image_layout(f.read(64), (source/ANDROID).stat().st_size)
         f.seek(0)
         android = hashlib.file_digest(f,'sha256').hexdigest()
     tree, cfg, meta = prepare_pair(original[ADT], original[CFG], ram)
