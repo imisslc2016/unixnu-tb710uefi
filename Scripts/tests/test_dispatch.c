@@ -124,7 +124,9 @@ EFI_STATUS EFIAPI UniXNUCheckXnu(EFI_HANDLE vol,INTN *timeout) {
 #define SerialPrint(...) ((void)0)
 #define MemoryFence() ((void)0)
 #define CleanupGraphics() (++cleanups)
-#define QuiesceAndroidUsb() ((void)0)
+#define TbReturnAndroid 0
+#define PrepareHandoff(...) TRUE
+#define QuiesceAndroidUsb() ((CONST CHAR16 *)NULL)
 #define ShowToastAndWait(...) ((void)0)
 #define UI_COLOR_DANGER 1
 #include "android.inc"
